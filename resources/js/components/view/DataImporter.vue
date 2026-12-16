@@ -358,17 +358,46 @@
             const normalizeColumnName = name => String(name ?? '').trim().toLocaleLowerCase();
 
             /**
-             * Similarity of two names from their Levenshtein distance, relative
-             * to the longer name. Case and surrounding whitespace are ignored.
+             * Words of a column name, e.g. 'entity_name', 'Entity Name' and
+             * 'entityName' all give ['entity', 'name'].
              */
-            const nameSimilarity = (a, b) => {
-                a = normalizeColumnName(a);
-                b = normalizeColumnName(b);
+            const columnWords = name => String(name ?? '')
+                .replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2')
+                .toLocaleLowerCase()
+                .split(/[^\p{L}\p{N}]+/u)
+                .filter(word => word.length > 0);
+
+            const levenshteinSimilarity = (a, b) => {
                 const length = Math.max(a.length, b.length);
                 if(length === 0) {
                     return 0;
                 }
                 return 1 - distance(a, b) / length;
+            };
+
+            /**
+             * Similarity of a name (e.g. 'Name' or an attribute label) and a
+             * column, from 0 (nothing in common) to 1 (same name). Uses the
+             * Levenshtein distance relative to the longer name, ignoring case.
+             * A column that contains the name as one of its words, such as
+             * 'entity_name' or 'Gewicht (g)', still counts as a close match.
+             */
+            const nameSimilarity = (name, column) => {
+                const whole = levenshteinSimilarity(normalizeColumnName(name), normalizeColumnName(column));
+                const nameWords = columnWords(name);
+                const words = columnWords(column);
+                if(nameWords.length == 0 || words.length <= nameWords.length) {
+                    return whole;
+                }
+
+                // Compare the name with each run of words of the same length
+                let bestPart = 0;
+                for(let i = 0; i + nameWords.length <= words.length; i++) {
+                    const part = words.slice(i, i + nameWords.length).join(' ');
+                    bestPart = Math.max(bestPart, levenshteinSimilarity(nameWords.join(' '), part));
+                }
+                // Slightly below a full match, so an exact column name wins
+                return Math.max(whole, bestPart * 0.9);
             };
 
             const guessFrom = function (arr, target) {
@@ -396,18 +425,21 @@
                     return;
                 }
 
-                // If the parent column is not available (anymore), we need to reset it
-                if(!setAndAvailable && reactive[key]) {
+                // If the column is not available (anymore), reset it and guess again
+                if(reactive[key]) {
                     reactive[key] = null;
-                    return;
+                    callback(null);
                 }
 
                 let bestGuess = {
                     col: null,
                     score: 0,
                 };
+                // The name and the parent can't be the same column
+                const otherColumns = [entitySettings.entityName, entitySettings.entityParent].filter(col => !!col);
+                const columns = state.availableColumns.filter(col => !otherColumns.includes(col));
                 for(const name of nameList) {
-                    const guess = guessFrom(state.availableColumns, name);
+                    const guess = guessFrom(columns, name);
                     if(guess.score > bestGuess.score) {
                         bestGuess = guess;
                     }
@@ -421,11 +453,11 @@
             };
 
             const guessNameColumn = _ => {
-                guessEntitySetting(entitySettings, 'entityName', ['name', 'key'], onNameColumnChanged);
+                guessEntitySetting(entitySettings, 'entityName', ['name', 'key', 'id', 'title', 'bezeichnung', 'titel'], onNameColumnChanged);
             };
 
             const guessParentColumn = _ => {
-                guessEntitySetting(entitySettings, 'entityParent', ['parent', 'path'], onParentColumnChanged);
+                guessEntitySetting(entitySettings, 'entityParent', ['parent', 'path', 'parent path', 'eltern', 'pfad', 'übergeordnet'], onParentColumnChanged);
             };
 
             /**
