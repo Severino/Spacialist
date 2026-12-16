@@ -1250,7 +1250,7 @@ class ApiDataImporterTest extends TestCase {
             'metadata' => $this->getMetaData(),
         ])
             ->assertStatus(400)
-            ->assertJson(['error' => 'This type is not an allowed root-type.']);
+            ->assertJson(['error' => 'The relationship between entity types is not allowed: TOP -> Feature']);
         $this->assertNull(Entity::getFromPath('Not a root'));
     }
 
@@ -1524,7 +1524,7 @@ class ApiDataImporterTest extends TestCase {
         ])
             ->assertStatus(400)
             ->assertJson([
-                'error' => 'Parent entity does not exist',
+                'error' => 'The parent entity does not exist: Does not exist',
                 'data' => ['on_value' => 'Does not exist'],
             ]);
     }
@@ -1538,7 +1538,7 @@ class ApiDataImporterTest extends TestCase {
             ['Import Child', 'Site A\\\\Twin', 'note'],
         ])
             ->assertStatus(400)
-            ->assertJson(['error' => "Path 'Site A\\\\Twin' is ambiguous"]);
+            ->assertJson(['error' => 'The path matches more than one entity: Site A\\\\Twin']);
         $this->assertEquals(0, Entity::where('name', 'Import Child')->count());
     }
 
@@ -1566,6 +1566,198 @@ class ApiDataImporterTest extends TestCase {
         $ranks = Entity::whereIn('id', $ids)->orderBy('rank')->pluck('rank')->all();
         $this->assertEquals(range(2, 1101), $ranks);
         $this->assertEquals(1100, Activity::where('subject_type', (new Entity)->getMorphClass())->whereIn('subject_id', $ids)->count());
+    }
+
+    /**
+     *
+     * Validation and import agree
+     *
+     */
+
+    private function postNestedValidation(array $rows) {
+        return $this->userRequest()->post('/api/v1/entity/import/validate', [
+            'file' => $this->createCSVFile(array_merge([['name', 'parent', 'Notizen']], $rows)),
+            'data' => $this->getData(
+                parentColumn: 'parent',
+                entityTypeId: 3,
+                attributes: [13 => 'Notizen'],
+            ),
+            'metadata' => $this->getMetaData(),
+        ]);
+    }
+
+    public function testValidationAcceptsParentCreatedEarlierInSameFile() {
+        $this->postNestedValidation([
+            ['Import Root', '', 'root note'],
+            ['Import Child', 'Import Root', 'child note'],
+            ['Import Grandchild', 'Import Root\\\\Import Child', 'grandchild note'],
+        ])
+            ->assertStatus(200)
+            ->assertExactJson([
+                'errors' => [],
+                'summary' => ['create' => 3, 'update' => 0, 'conflict' => 0],
+            ]);
+    }
+
+    public function testValidationRejectsParentCreatedLaterInFile() {
+        // The import handles the rows in order, so the parent has to come first
+        $rows = [
+            ['Import Child', 'Import Root', 'child note'],
+            ['Import Root', '', 'root note'],
+        ];
+        $this->postNestedValidation($rows)
+            ->assertStatus(200)
+            ->assertJson([
+                'errors' => ['[2] The parent entity does not exist: Import Root'],
+                'summary' => ['create' => 1, 'update' => 0, 'conflict' => 1],
+            ]);
+        $this->postNestedImport($rows)->assertStatus(400);
+    }
+
+    public function testValidationCountsSameEntityTwiceInFileAsCreateAndUpdate() {
+        $this->postNestedValidation([
+            ['Import Root', '', 'first note'],
+            ['Import Root', '', 'second note'],
+        ])
+            ->assertStatus(200)
+            ->assertJson([
+                'errors' => [],
+                'summary' => ['create' => 1, 'update' => 1, 'conflict' => 0],
+            ]);
+    }
+
+    public function testValidationAndImportRejectAmbiguousEntity() {
+        $this->actingAs($this->user);
+        Entity::create(['name' => 'Twin'], 3, $this->user, 1);
+        Entity::create(['name' => 'Twin'], 3, $this->user, 1);
+        $rows = [['Twin', 'Site A', 'note']];
+
+        $this->postNestedValidation($rows)
+            ->assertStatus(200)
+            ->assertJson([
+                'errors' => ['[2] The path matches more than one entity: Site A\\\\Twin'],
+                'summary' => ['create' => 0, 'update' => 0, 'conflict' => 1],
+            ]);
+        $this->postNestedImport($rows)
+            ->assertStatus(400)
+            ->assertJson(['error' => 'The path matches more than one entity: Site A\\\\Twin']);
+    }
+
+    public function testValidationAcceptsEmptyAttributeCellLikeImport() {
+        // Empty cells are skipped by the import, even for types that would reject ''
+        $rows = [
+            ['name', 'parent', 'Gewicht', 'Lagerstätte'],
+            ['Find 1', 'Site A', '', ''],
+        ];
+        $this->userRequest()->post('/api/v1/entity/import/validate', [
+            'file' => $this->createCSVFile($rows),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 6, attributes: [12 => 'Gewicht', 18 => 'Lagerstätte']),
+            'metadata' => $this->getMetaData(),
+        ])
+            ->assertStatus(200)
+            ->assertJson([
+                'errors' => [],
+                'summary' => ['create' => 1, 'update' => 0, 'conflict' => 0],
+            ]);
+        $this->importFindsBelowSiteA($rows)->assertStatus(201);
+    }
+
+    public function testDataImportFailsWithoutNameColumn() {
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([['other', 'Notizen'], ['Import Root', 'note']]),
+            'data' => $this->getData(attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(),
+        ])
+            ->assertStatus(400)
+            ->assertJson(['error' => 'The column for the name does not exist: name']);
+        $this->assertNull(Entity::getFromPath('Import Root'));
+    }
+
+    public function testDataImportFailsWithEmptyName() {
+        $this->postNestedImport([
+            ['Import Root', '', 'note'],
+            ['', '', 'note'],
+        ])
+            ->assertStatus(400)
+            ->assertJson([
+                'error' => 'Name is missing',
+                'data' => ['count' => 2, 'on' => 'name', 'on_index' => 1],
+            ]);
+        $this->assertNull(Entity::getFromPath('Import Root'));
+    }
+
+    public function testDataImportFailsWithMismatchingColumns() {
+        $this->postNestedImport([
+            ['Import Root', '', 'note'],
+            ['Import Child', 'Import Root'],
+        ])->assertStatus(400);
+        $this->assertNull(Entity::getFromPath('Import Root'));
+    }
+
+    /**
+     *
+     * Entity attribute values
+     *
+     */
+
+    private function createTwinsBelowSites(): void {
+        $this->actingAs($this->user);
+        // 'Twin' below 'Site A' and below 'Site B': the name alone is ambiguous
+        Entity::create(['name' => 'Twin'], 3, $this->user, 1);
+        Entity::create(['name' => 'Twin'], 3, $this->user, 7);
+    }
+
+    public function testDataImportEntityAttributeAcceptsUniqueName() {
+        $this->importFindsBelowSiteA([
+            ['name', 'parent', 'Gewicht', 'Lagerstätte'],
+            ['Find 1', 'Site A', '', 'Befund 1'],
+        ])->assertStatus(201);
+
+        $this->assertEquals(
+            Entity::getFromPath('Site A\\\\Befund 1'),
+            AttributeValue::where('entity_id', Entity::getFromPath('Site A\\\\Find 1'))->where('attribute_id', 18)->sole()->entity_val
+        );
+    }
+
+    public function testDataImportEntityAttributeRejectsAmbiguousName() {
+        $this->createTwinsBelowSites();
+
+        $rows = [
+            ['name', 'parent', 'Gewicht', 'Lagerstätte'],
+            ['Find 1', 'Site A', '', 'Twin'],
+        ];
+        $this->importFindsBelowSiteA($rows)
+            ->assertStatus(400)
+            ->assertJson([
+                'error' => 'Entity is ambiguous, use the full path: Twin',
+                'data' => ['on_name' => 'Lagerstätte', 'on_value' => 'Twin'],
+            ]);
+        $this->assertNull(Entity::getFromPath('Site A\\\\Find 1'));
+
+        $this->userRequest()->post('/api/v1/entity/import/validate', [
+            'file' => $this->createCSVFile($rows),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 6, attributes: [12 => 'Gewicht', 18 => 'Lagerstätte']),
+            'metadata' => $this->getMetaData(),
+        ])
+            ->assertStatus(200)
+            ->assertJson([
+                'errors' => ['[2] Attribute could not be imported: {{Lagerstätte}} => {{Twin}}'],
+                'summary' => ['conflict' => 1],
+            ]);
+    }
+
+    public function testDataImportEntityAttributeAcceptsPathForAmbiguousName() {
+        $this->createTwinsBelowSites();
+
+        $this->importFindsBelowSiteA([
+            ['name', 'parent', 'Gewicht', 'Lagerstätte'],
+            ['Find 1', 'Site A', '', 'Site B\\\\Twin'],
+        ])->assertStatus(201);
+
+        $this->assertEquals(
+            Entity::getFromPath('Site B\\\\Twin'),
+            AttributeValue::where('entity_id', Entity::getFromPath('Site A\\\\Find 1'))->where('attribute_id', 18)->sole()->entity_val
+        );
     }
 
     /**

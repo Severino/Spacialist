@@ -71,6 +71,7 @@ return [
     ],
     'not_in'               => 'The selected :attribute is invalid.',
     'numeric'              => 'The :attribute must be a number.',
+    'object_ambiguous'     => ':Object is ambiguous, use the full path.',
     'object_missing'       => ':Object does not exist.',
     'present'              => 'The :attribute field must be present.',
     'regex'                => 'The :attribute format is invalid.',

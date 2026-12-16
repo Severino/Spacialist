@@ -27,6 +27,18 @@ class EntityAttributeTest extends TestCase {
         EntityAttribute::fromImport($input);
     }
 
+    public function testFromImportAmbiguousName() {
+        $user = \App\User::find(1);
+        $this->actingAs($user);
+        // 'Twin' below 'Site A' and below 'Site B'
+        $first = \App\Entity::create(['name' => 'Twin'], 3, $user, 1);
+        \App\Entity::create(['name' => 'Twin'], 3, $user, 7);
+
+        $this->assertEquals($first['entity']->id, EntityAttribute::fromImport('Site A\\\\Twin'));
+        $this->expectException(InvalidDataException::class);
+        EntityAttribute::fromImport('Twin');
+    }
+
     /**
      * Test export of attribute (attribute value id = 35)
      *

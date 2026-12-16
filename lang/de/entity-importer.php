@@ -10,10 +10,11 @@ return [
     'attribute-id-does-not-exist' => 'Die Attribut-ID existiert nicht: :attributes',
     'attribute-column-does-not-exist' => 'Die Attribut-Spalten existieren nicht: :columns',
     'name-column-does-not-exist' => 'Die Spalte für den Namen existiert nicht: :column',
-    'parent-column-does-non-exist' => 'Die Spalte für die Eltern-Entität existiert nicht: :column',
+    'parent-column-does-not-exist' => 'Die Spalte für die Eltern-Entität existiert nicht: :column',
     'parent-entity-does-not-exist' => 'Die Eltern-Entität existiert nicht: :entity',
-    'entity-type-does-not-exist' => 'Der Entitäts-Typ existiert nicht: :type',
+    'entity-type-does-not-exist' => 'Der Entitäts-Typ existiert nicht: :entity_type_id',
     'entity-type-relation-not-allowed' => 'Die Beziehung zwischen Entitäts-Typen ist nicht zulässig: :parent -> :child',
+    'path-ambiguous' => 'Der Pfad passt auf mehrere Entitäten: :path',
     'entity-already-exists' => 'Die Entität existiert bereits: :entity',
     'name-column-empty' => 'Name fehlt',
     'no-headers-found' => 'Keine Spalten gefunden'

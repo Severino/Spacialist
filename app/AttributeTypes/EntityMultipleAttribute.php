@@ -3,6 +3,7 @@
 namespace App\AttributeTypes;
 
 use App\Entity;
+use App\Exceptions\AmbiguousValueException;
 use App\Exceptions\InvalidDataException;
 use App\Utils\StringUtils;
 
@@ -19,7 +20,11 @@ class EntityMultipleAttribute extends AttributeBase
         $parts = explode(';', $data);
         foreach($parts as $part) {
             $trimmedPart = trim($part);
-            $entityId = Entity::getFromPath($trimmedPart);
+            try {
+                $entityId = Entity::getFromPath($trimmedPart);
+            } catch(AmbiguousValueException $e) {
+                throw InvalidDataException::ambiguousEntity($trimmedPart);
+            }
             if($entityId === null) {
                 $missingEntitiesList[] = $trimmedPart;
             } else {
