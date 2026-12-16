@@ -1694,6 +1694,35 @@ class ApiDataImporterTest extends TestCase {
         $this->assertNull(Entity::getFromPath('Import Root'));
     }
 
+    public function testMultilineValuesInValidationAndImport() {
+        // Quoted value with a vertical tab (FileMaker line break), “curly” and
+        // doubled quotes and a real line break
+        $text = "very long text\vwith VT and “quotes” and \"\"doubled\"\": the next is a real line break:\n";
+        $csv = "name,Notizen,parent\nSAMPLE_ID,\"$text\",Site A\nSAMPLE_2,plain,Site A\n";
+        $file = UploadedFile::fake()->createWithContent('multiline.csv', $csv);
+        $request = [
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 6, attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(),
+        ];
+
+        $this->userRequest()->post('/api/v1/entity/import/validate', ['file' => $file] + $request)
+            ->assertStatus(200)
+            ->assertExactJson([
+                'errors' => [],
+                'summary' => ['create' => 2, 'update' => 0, 'conflict' => 0],
+            ]);
+
+        $file = UploadedFile::fake()->createWithContent('multiline.csv', $csv);
+        $this->userRequest()->post('/api/v1/entity/import', ['file' => $file] + $request)
+            ->assertStatus(201);
+
+        $this->assertEquals(
+            "very long text\nwith VT and “quotes” and \"doubled\": the next is a real line break:",
+            AttributeValue::where('entity_id', Entity::getFromPath('Site A\\\\SAMPLE_ID'))->where('attribute_id', 13)->sole()->str_val
+        );
+        $this->assertNotNull(Entity::getFromPath('Site A\\\\SAMPLE_2'));
+    }
+
     /**
      *
      * Entity attribute values

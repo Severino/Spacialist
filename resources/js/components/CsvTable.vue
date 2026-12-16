@@ -152,18 +152,26 @@
                     striped_data: null,
                     ...csvSettings,
                 };
-                const headerRow = props.content.split('\n')[0];
-                const header = state.dsv.parseRows(headerRow)[0];
+                // Some programs (e.g. FileMaker) export a line break inside a
+                // value as vertical tab. The importer turns them into line breaks.
+                const normalize = value => value.replaceAll('\v', '\n');
                 if(csvSettings.hasHeaderRow) {
-                    res.header = header;
-                    res.data = state.dsv.parse(props.content);
+                    res.data = state.dsv.parse(props.content, row => {
+                        for(const key in row) {
+                            row[key] = normalize(row[key]);
+                        }
+                        return row;
+                    });
+                    // Read from the parsed data, a header may contain quoted line breaks
+                    res.header = res.data.columns;
                 }
                 else {
+                    res.data = state.dsv.parseRows(props.content, row => row.map(normalize));
                     const headerPlaceholder = [];
-                    for(let i = 0; i < header.length; i++) {
+                    const columnCount = res.data.length > 0 ? res.data[0].length : 0;
+                    for(let i = 0; i < columnCount; i++) {
                         headerPlaceholder.push(`#${i + 1}`);
                     }
-                    res.data = state.dsv.parseRows(props.content);
                     res.header = headerPlaceholder;
                 }
                 state.computedRows = res;

@@ -25,22 +25,23 @@ class Csv extends Parser {
     /**
      * Parses a CSV file.
      *
+     * Rows are read as CSV records, so a quoted value may contain line
+     * breaks. Empty lines are skipped.
+     *
      * @param resource $fileHandle - The file handle to the CSV file
-     * @param callable $$rowCallback -
+     * @param callable $rowCallback - Called with the row (column name => value), its index and the headers
      */
     public function parse($fileHandle, callable $rowCallback): void {
         $rowIndex = 0;
         $this->rows = 0;
-        // We don't use the fgetcsv function to change the file encoding to UTF-8.
-        while(($row = fgets($fileHandle)) !== false) {
+        while(($cols = $this->readRecord($fileHandle)) !== false) {
             $this->rows++;
             if($this->hasHeaderRow && $rowIndex === 0) {
                 $rowIndex++;
                 continue;
             }
 
-            $row = $this->toUtf8($row);
-            $row = $this->parseRow($row);
+            $row = $this->parseRow($cols);
             $rowCallback($row, $rowIndex, $this->headers);
             $rowIndex++;
         }
@@ -56,19 +57,18 @@ class Csv extends Parser {
      * @return array $headers - The headers of the CSV file
      */
     public function parseHeaders($fileHandle): array {
-        $headers = null;
-
-        $row = fgets($fileHandle);
-        if(!$row) {
+        $cols = $this->readRecord($fileHandle);
+        if($cols === false) {
             throw new \Exception("File is empty.");
         }
 
         if($this->hasHeaderRow) {
-            $utf8Line = $this->toUtf8($row);
-            $headers = $this->fromCsvLine($utf8Line);
-            $headers = array_map(fn ($header) => trim($header), $headers);
+            $headers = array_map(fn ($header) => trim($header), $cols);
         } else {
-            $headers = $this->generateNumberHeaders($row);
+            $headers = [];
+            for($i = 1; $i <= count($cols); $i++) {
+                $headers[] = "#$i";
+            }
         }
         $this->headerCount = count($headers);
 
@@ -77,31 +77,45 @@ class Csv extends Parser {
         return $headers;
     }
 
-    private function generateNumberHeaders(string $row): array {
-        $headers = [];
-        // $parts = explode($this->delimiter, $row);
-        $parts = $this->fromCsvLine($row);
-        for($i = 1; $i <= count($parts); $i++) {
-            $headers[] = "#$i";
+    /**
+     * Reads the next record, which may span several lines when a quoted
+     * value contains line breaks. Quotes inside a quoted value are doubled
+     * (""), as in RFC 4180.
+     *
+     * @return array|false The values of the record, false at the end of the file
+     */
+    private function readRecord($fileHandle): array|false {
+        while(($cols = fgetcsv($fileHandle, 0, $this->delimiter, '"', '')) !== false) {
+            // Skip empty lines
+            if(count($cols) === 1 && ($cols[0] === null || trim($cols[0]) === '')) {
+                continue;
+            }
+            return array_map(fn ($value) => $this->normalizeValue($value ?? ''), $cols);
         }
-
-        return $headers;
+        return false;
     }
 
     /**
-     * Gets a single row from a CSV line string.
+     * Converts the value to UTF-8 and turns vertical tabs into line breaks.
+     * Some programs (e.g. FileMaker) export a line break inside a value
+     * as vertical tab, to keep each record on one line.
+     */
+    private function normalizeValue(string $value): string {
+        return str_replace("\v", "\n", $this->toUtf8($value));
+    }
+
+    /**
+     * Maps the values of a record to the headers.
      *
-     * @param string $line - The line from the CSV file
+     * @param array $cols - The values of the record
      * @return array $row - Associative array using the headers as keys and the values from the line as values
      */
-    private function parseRow(string $line): array {
+    private function parseRow(array $cols): array {
         if(empty($this->headers)) {
             throw new \Exception("Headers are not set. Run parseHeaders first.");
         }
 
         $row = [];
-
-        $cols = $this->fromCsvLine($line);
         $colCount = count($cols);
         if($this->headerCount != $colCount) {
             $headerRow = implode($this->delimiter, $this->headers);
@@ -143,14 +157,6 @@ class Csv extends Parser {
 
     public function getDataRows(): int {
         return $this->rows - ($this->hasHeaderRow ? 1 : 0);
-    }
-
-    /**
-     * Helper function to get the CSV from a line.
-     * Always using the correct delimiter.
-     */
-    private function fromCsvLine(string $line): array {
-        return str_getcsv($line, separator: $this->delimiter);
     }
 
     private function verifyColumnExists(string $column): void {
