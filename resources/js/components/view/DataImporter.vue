@@ -524,33 +524,47 @@
                 formData.append('progress_id', progressId);
                 startProgress(progressId);
 
+                // Success and failure are handled separately, so an error while
+                // updating the UI after a successful import is not shown as a
+                // failed import.
                 importEntityData(formData, onUploadProgress).then(data => {
                     stopProgress();
+                    state.uploading = false;
+                    state.imported = true;
                     state.progress.phase = 'done';
                     state.progress.percent = 100;
                     state.progress.rows = data.entities.length;
-                    state.imported = true;
-                    entityStore.addImportedEntities(data.created);
-                    toast.$toast(t('main.importer.success', {
-                        cnt: data.entities.length
-                    }, data.entities.length), '', {
-                        duration: 2500,
-                        autohide: true,
-                        channel: 'success',
-                        icon: true,
-                        simple: true,
-                    });
-                }).catch(axiosError => {
+
+                    try {
+                        toast.$toast(t('main.importer.success', {
+                            cnt: data.entities.length
+                        }, data.entities.length), '', {
+                            duration: 2500,
+                            autohide: true,
+                            channel: 'success',
+                            icon: true,
+                            simple: true,
+                        });
+                    } catch(e) {
+                        console.error(e);
+                    }
+                    // Reload the affected parts of the entity tree
+                    entityStore.addImportedEntities(data.created || []).catch(e => console.error(e));
+                }, axiosError => {
                     stopProgress();
+                    state.uploading = false;
                     state.progress.phase = 'failed';
+                    if(!axiosError?.response) {
+                        // No response, e.g. the connection was lost
+                        console.error(axiosError);
+                        return;
+                    }
                     handleUnhandledErrors(axiosError, (e) => {
                         showImportError({
                             message: e.response.data.error,
                             data: e.response.data.data,
                         });
                     });
-                }).finally(_ => {
-                    state.uploading = false;
                 });
             };
             const addFile = (file) => {
