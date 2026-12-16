@@ -2,7 +2,12 @@
 
 namespace App\Import;
 
+use App\Exceptions\AttributeImportException;
 use App\Exceptions\CsvColumnMismatchException;
+use App\Exceptions\ImportException;
+use App\Exceptions\InvalidDataException;
+use App\Exceptions\Structs\AttributeImportExceptionStruct;
+use App\Exceptions\Structs\ImportExceptionStruct;
 use App\File\Csv;
 use App\Entity;
 use App\EntityType;
@@ -10,9 +15,12 @@ use App\EntityTypeRelation;
 use App\Exceptions\AmbiguousValueException;
 use App\Import\ImportResolution;
 use App\Attribute;
+use App\AttributeValue;
 use App\AttributeTypes\AttributeBase;
 use App\ThConcept;
 use Exception;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
+use Illuminate\Support\Facades\DB;
 
 enum Action {
     case CREATE;
@@ -128,6 +136,234 @@ class EntityImporter {
 
         fclose($handle);
         return $this->resolver;
+    }
+
+    /**
+     * Imports the entities of the CSV file at $filepath inside a single
+     * database transaction. Entities that do not exist yet are created,
+     * existing ones get their mapped attribute values set or updated.
+     *
+     * @return array The ids of all created or updated entities.
+     * @throws EntityImportException When the import has to be aborted.
+     *         The transaction is rolled back in that case.
+     */
+    public function import(string $filepath, $user): array {
+        $handle = fopen($filepath, 'r');
+
+        $hasHeaderRow = $this->metadata['has_header_row'];
+        $delimiter = $this->metadata['delimiter'];
+
+        $nameColumn = trim($this->nameColumn);
+        $parentColumn = $this->parentColumn;
+        $entityTypeId = $this->entityTypeId;
+        $attributesMapping = array_map(fn ($col) => trim($col), $this->attributesMap);
+
+        $headerRow = null;
+        $hasParent = false;
+        $attributeIdToColumnIdxMapping = [];
+        $attributeTypes = [];
+        $changedEntities = [];
+
+        DB::beginTransaction();
+
+        $affectedRows = 0;
+        $parentIdx = null;
+        $nameIdx = null;
+
+        // Getting headers
+        if(($row = fgetcsv($handle, 0, $delimiter)) !== false) {
+            $row = sp_trim_array($row);
+            try {
+                $headerRow = $row;
+                for($i = 0; $i < count($row); $i++) {
+                    // Use the provided column name or the column number
+                    $columnName = $hasHeaderRow ? $row[$i] : "#" . ($i + 1);
+
+                    if($columnName == $nameColumn) {
+                        $nameIdx = $i;
+                    } else if(isset($parentColumn) && $columnName == $parentColumn) {
+                        $parentIdx = $i;
+                        $hasParent = true;
+                    }
+
+                    foreach($attributesMapping as $id => $a) {
+                        if($a == $columnName) {
+                            $attributeIdToColumnIdxMapping[$id] = $i;
+                            $attributeTypes[$id] = Attribute::findOrFail($id)->datatype;
+                            break;
+                        }
+                    }
+                }
+            } catch(ModelNotFoundException $e) {
+                $this->abortImport([
+                    'error' => __('entity-importer.attribute-id-does-not-exist', ['attributes' => join(', ', $e->getIds())]),
+                    'data' => new ImportExceptionStruct(),
+                ]);
+            }
+        }
+
+        // When we have no header row, we need to rewind the file handle
+        if(!$hasHeaderRow) {
+            rewind($handle);
+        }
+
+        // Processing rows
+        while(($row = fgetcsv($handle, 0, $delimiter)) !== false) {
+            $row = sp_trim_array($row);
+            $affectedRows++;
+
+            if(!isset($nameIdx)) {
+                throw new ImportException(
+                    "Name column '" . $nameColumn . "' could not be found in CSV file",
+                    400,
+                    new ImportExceptionStruct(on: $nameColumn)
+                );
+            }
+
+            $rootEntityPath = $hasParent ? $row[$parentIdx] : null;
+            $entityName = $row[$nameIdx];
+            $entityPath = $entityName;
+            $entityId = null;
+
+            $errorResponseData = new ImportExceptionStruct(
+                count: count($changedEntities) + 1,
+                entry: $entityName,
+            );
+
+            if($hasParent && !empty($rootEntityPath)) {
+                $entityPath = implode(self::PARENT_DELIMITER, [$rootEntityPath, $entityName]);
+
+                $errorResponseData->on = $headerRow[$parentIdx];
+                $errorResponseData->on_index = $parentIdx + 1;
+                $errorResponseData->on_value = $row[$parentIdx];
+
+                try {
+                    $parentEntity = Entity::getFromPath($rootEntityPath);
+                    if(!isset($parentEntity)) {
+                        $this->abortImport([
+                            'error' => __('Parent entity does not exist'),
+                            'data' => $errorResponseData,
+                        ]);
+                    }
+                } catch(AmbiguousValueException $ave) {
+                    $this->abortImport([
+                        'error' => __($ave->getMessage()),
+                        'data' => $errorResponseData,
+                    ]);
+                }
+            }
+
+            try {
+                $entityId = Entity::getFromPath($entityPath);
+            } catch(AmbiguousValueException $ave) {
+                $this->abortImport([
+                    'error' => __($ave->getMessage()),
+                    'data' => $errorResponseData,
+                ]);
+            }
+
+            try {
+                if($entityId == null) {
+                    $entity = $this->createImportedEntity($entityName, $rootEntityPath, $entityTypeId, $user);
+
+                    // If create entity fails, return error
+                    if($entity["type"] !== "entity") {
+                        $this->abortImport([
+                            'error' => $entity['msg'],
+                            'data' => [
+                                'count' => count($changedEntities) + 1,
+                                'entry' => $entityName,
+                                'on' => __('Create Entity from given data'),
+                            ],
+                        ], $entity['code']);
+                    }
+
+                    $entityId = $entity['entity']->id;
+                }
+
+                $this->setOrUpdateImportedAttributes($entityId, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $user);
+                $changedEntities[] = $entityId;
+            } catch(EntityImportException $e) {
+                throw $e;
+            } catch(AttributeImportException $e) {
+                $this->abortImport($e->toImportExceptionObject(count($changedEntities) + 1, $entityName));
+            } catch(ImportException $e) {
+                $this->abortImport([
+                    'error' => $e->getMessage(),
+                    'data' => $e->getData(),
+                ]);
+            } catch(Exception $e) {
+                $this->abortImport([
+                    'error' => $e->getMessage(),
+                    'data' => $errorResponseData,
+                ]);
+            }
+        }
+
+        if($affectedRows === 0) {
+            $this->abortImport([
+                'error' => __('entity-importer.empty'),
+            ]);
+        }
+
+        fclose($handle);
+        DB::commit();
+        return $changedEntities;
+    }
+
+    /**
+     * Rolls back the running import transaction and aborts the import.
+     */
+    private function abortImport(array $payload, int $status = 400): never {
+        DB::rollBack();
+        throw new EntityImportException($payload, $status);
+    }
+
+    private function createImportedEntity($entityName, ?string $rootEntityPath, $entityTypeId, $user) {
+        $rootEntityId = null;
+        if(isset($rootEntityPath)) {
+            try {
+                $rootEntityId = Entity::getFromPath($rootEntityPath);
+            } catch(AmbiguousValueException $ave) {
+                throw new Exception($ave->getMessage());
+            }
+        }
+
+        return Entity::create([
+            'name' => $entityName,
+        ], $entityTypeId, $user, $rootEntityId);
+    }
+
+    private function setOrUpdateImportedAttributes($entity_id, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $user) {
+        foreach($attributeIdToColumnIdxMapping as $key => $colIdx) {
+            $aid = intval($key);
+            $type = $attributeTypes[$aid];
+
+            $attrVal = AttributeValue::firstOrNew([
+                'entity_id' => $entity_id,
+                'attribute_id' => $key,
+            ], [
+                'user_id' => $user->id,
+            ]);
+            try {
+                $setValue = $attrVal->setValueFromRaw($row[$colIdx], $type);
+            } catch(InvalidDataException $e) {
+                throw new AttributeImportException(
+                    $e->getMessage(),
+                    new AttributeImportExceptionStruct(
+                        type: $type,
+                        columnIndex: $colIdx + 1,
+                        columnValue: $row[$colIdx],
+                        columnName: $headerRow[$colIdx]
+                    )
+                );
+            }
+
+            if($setValue === null) {
+                continue;
+            }
+            $attrVal->save();
+        }
     }
 
     private function verifyNameColumn($headers): bool {
