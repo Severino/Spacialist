@@ -1056,6 +1056,14 @@
                     "msg_detail": "Fehler beim Importieren des Eintrags in Zeile {count} (<span class='fst-italic'>{name}</span>) in Spalte <span class='fw-bold'>{col_name}</span> (#{index}) mit Datentyp <span class='fst-italic'>{datatype}</span> und dem fehlerhaften Wert <span class='fw-bold'>{value}</span>",
                     "msg": "Fehler beim Importieren des Eintrags in Zeile {count} (<span class='fst-italic'>{name}</span>): <span class='fw-bold'>{value}</span>"
                 }
+            },
+            "progress": {
+                "uploading": "Datei wird hochgeladen…",
+                "importing": "Importiere…",
+                "saving": "Speichere…",
+                "done": "Import abgeschlossen",
+                "failed": "Import fehlgeschlagen",
+                "rows": "{cnt} Zeile | {cnt} Zeilen"
             }
         },
         "map": {

@@ -7,6 +7,7 @@ use App\Entity;
 use App\Events\AttributeValueCreated;
 use App\Events\AttributeValueUpdated;
 use App\Events\EntityDataUpdated;
+use App\Events\EntitiesImported;
 use App\Events\EntityCreated;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -1111,7 +1112,7 @@ class ApiDataImporterTest extends TestCase {
             ['Import Child', 'Import Root', 'child note'],
         ])->assertStatus(201);
 
-        $entityIds = $response->json();
+        $entityIds = $response->json('entities');
         $valueIds = AttributeValue::whereIn('entity_id', $entityIds)->pluck('id')->all();
         $activities = Activity::where('id', '>', $activityBefore)->get();
 
@@ -1134,7 +1135,11 @@ class ApiDataImporterTest extends TestCase {
         // level outside of the import's own transaction.
         $outsideLevel = DB::transactionLevel();
         $dispatchedAtLevel = [];
-        foreach([EntityCreated::class, EntityDataUpdated::class, AttributeValueCreated::class, AttributeValueUpdated::class] as $event) {
+        $imported = [];
+        Event::listen(EntitiesImported::class, function($e) use (&$imported) {
+            $imported[] = $e;
+        });
+        foreach([EntitiesImported::class, EntityCreated::class, EntityDataUpdated::class, AttributeValueCreated::class, AttributeValueUpdated::class] as $event) {
             Event::listen($event, function($e) use (&$dispatchedAtLevel) {
                 $dispatchedAtLevel[] = [get_class($e), DB::transactionLevel()];
             });
@@ -1146,17 +1151,27 @@ class ApiDataImporterTest extends TestCase {
         ])->assertStatus(201);
 
         $classes = array_count_values(array_column($dispatchedAtLevel, 0));
-        $this->assertEquals(2, $classes[EntityCreated::class] ?? 0);
-        // One event per entity with all of its imported values, instead of one per value
-        $this->assertEquals(2, $classes[EntityDataUpdated::class] ?? 0);
+        // One event for all new entities instead of one per entity or value.
+        // New entities can't be open anywhere, so no EntityDataUpdated for them.
+        $this->assertEquals(1, $classes[EntitiesImported::class] ?? 0);
+        $this->assertArrayNotHasKey(EntityCreated::class, $classes);
+        $this->assertArrayNotHasKey(EntityDataUpdated::class, $classes);
         $this->assertArrayNotHasKey(AttributeValueCreated::class, $classes);
+
+        $rootId = Entity::getFromPath('Import Root');
+        $this->assertEquals(2, $imported[0]->count);
+        $this->assertEquals(3, $imported[0]->entity_type_id);
+        $this->assertEqualsCanonicalizing([
+            ['parent_id' => null, 'count' => 1],
+            ['parent_id' => $rootId, 'count' => 1],
+        ], $imported[0]->parents);
         foreach($dispatchedAtLevel as [$class, $level]) {
             $this->assertEquals($outsideLevel, $level, "$class was broadcast inside the import transaction.");
         }
     }
 
     public function testDataImportRollsBackEverythingOnFailure() {
-        Event::fake([EntityCreated::class, EntityDataUpdated::class, AttributeValueCreated::class, AttributeValueUpdated::class]);
+        Event::fake([EntitiesImported::class, EntityCreated::class, EntityDataUpdated::class, AttributeValueCreated::class, AttributeValueUpdated::class]);
 
         $levelBefore = DB::transactionLevel();
         $entitiesBefore = Entity::count();
@@ -1183,13 +1198,62 @@ class ApiDataImporterTest extends TestCase {
         Event::assertNotDispatched(AttributeValueCreated::class);
         Event::assertNotDispatched(AttributeValueUpdated::class);
         Event::assertNotDispatched(EntityDataUpdated::class);
+        Event::assertNotDispatched(EntitiesImported::class);
+    }
+
+    public function testDataImportCreatesEntitiesLikeEntityCreate() {
+        $topRankBefore = Entity::whereNull('root_entity_id')->max('rank');
+
+        $response = $this->postNestedImport([
+            ['Import Root', '', 'root note'],
+            ['Import Child 1', 'Import Root', ''],
+            ['Import Child 2', 'Import Root', ''],
+        ])->assertStatus(201);
+        [$rootId, $child1Id, $child2Id] = $response->json('entities');
+        $this->assertEqualsCanonicalizing([
+            ['parent_id' => null, 'count' => 1],
+            ['parent_id' => $rootId, 'count' => 2],
+        ], $response->json('created'));
+
+        $root = Entity::find($rootId);
+        $this->assertEquals($topRankBefore + 1, $root->rank);
+        $this->assertNull($root->root_entity_id);
+        $this->assertEquals(3, $root->entity_type_id);
+        $this->assertEquals($this->user->id, $root->user_id);
+        $this->assertEquals([], $root->metadata);
+        $this->assertEquals(1, Entity::find($child1Id)->rank);
+        $this->assertEquals(2, Entity::find($child2Id)->rank);
+        $this->assertEquals($rootId, Entity::find($child2Id)->root_entity_id);
+
+        // Same activity entry as Entity::create() writes
+        $this->actingAs($this->user);
+        $regular = Entity::create(['name' => 'Regular'], 3, $this->user)['entity'];
+        $importedActivity = Activity::where('subject_type', (new Entity)->getMorphClass())->where('subject_id', $rootId)->sole();
+        $regularActivity = Activity::where('subject_type', (new Entity)->getMorphClass())->where('subject_id', $regular->id)->sole();
+        foreach(['log_name', 'description', 'event', 'subject_type', 'causer_type', 'causer_id'] as $column) {
+            $this->assertEquals($regularActivity->{$column}, $importedActivity->{$column}, $column);
+        }
+        $this->assertEquals(array_keys($regularActivity->properties['attributes']), array_keys($importedActivity->properties['attributes']));
+        $this->assertEquals('Import Root', $importedActivity->properties['attributes']['name']);
+    }
+
+    public function testDataImportRejectsTypeThatIsNotAllowedAsRoot() {
+        // Type 4 is not a root type
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([['name'], ['Not a root']]),
+            'data' => $this->getData(entityTypeId: 4),
+            'metadata' => $this->getMetaData(),
+        ])
+            ->assertStatus(400)
+            ->assertJson(['error' => 'This type is not an allowed root-type.']);
+        $this->assertNull(Entity::getFromPath('Not a root'));
     }
 
     public function testDataImportActivityMatchesRegularSave() {
         $response = $this->postNestedImport([
             ['Import Root', '', 'root note'],
         ])->assertStatus(201);
-        $entityId = $response->json()[0];
+        $entityId = $response->json('entities')[0];
         $imported = AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->firstOrFail();
         $importedActivity = Activity::where('subject_type', $imported->getMorphClass())->where('subject_id', $imported->id)->sole();
 
@@ -1240,5 +1304,52 @@ class ApiDataImporterTest extends TestCase {
         $this->assertEquals($entityId, $dispatched[0]->entity->id);
         $this->assertEquals('second note', $dispatched[0]->attributeValues[0]['value']);
         $this->assertEquals(13, $dispatched[0]->attributeValues[0]['attributeValue']['attribute_id']);
+    }
+
+    public function testDataImportReportsProgress() {
+        $progressId = 'test-progress-1234';
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([
+                ['name', 'parent', 'Notizen'],
+                ['Import Root', '', 'root note'],
+                ['Import Child', 'Import Root', 'child note'],
+            ]),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 3, attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(),
+            'progress_id' => $progressId,
+        ])->assertStatus(201);
+
+        $this->userRequest()->get("/api/v1/entity/import/progress/$progressId")
+            ->assertStatus(200)
+            ->assertJson([
+                'phase' => 'done',
+                'rows' => 2,
+                'percent' => 100,
+                'error' => null,
+            ]);
+    }
+
+    public function testDataImportReportsFailedProgress() {
+        $progressId = 'test-progress-failed';
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([
+                ['name', 'parent', 'Abmessungen'],
+                ['imported', 'Site A', 'not a dimension'],
+            ]),
+            'data' => $this->getDimensionsData(),
+            'metadata' => $this->getMetaData(),
+            'progress_id' => $progressId,
+        ])->assertStatus(400);
+
+        $this->userRequest()->get("/api/v1/entity/import/progress/$progressId")
+            ->assertStatus(200)
+            ->assertJson(['phase' => 'failed']);
+    }
+
+    public function testImportProgressUnknownOrInvalidId() {
+        $this->userRequest()->get('/api/v1/entity/import/progress/does-not-exist-1')
+            ->assertStatus(404);
+        $this->userRequest()->get('/api/v1/entity/import/progress/bad!')
+            ->assertStatus(400);
     }
 }

@@ -9,13 +9,8 @@ use App\Events\EntityDataUpdated;
 use App\Observers\EntityAttributeObserver;
 use App\User;
 use Illuminate\Broadcasting\BroadcastException;
-use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
-use Spatie\Activitylog\ActivityLogStatus;
-use Spatie\Activitylog\ActivitylogServiceProvider;
-use Spatie\Activitylog\CauserResolver;
-use Spatie\Activitylog\Facades\LogBatch;
 
 /**
  * Writes the attribute values of an import in chunks.
@@ -40,6 +35,11 @@ class AttributeValueWriter {
     /** Values waiting to be written: [entity_id, attribute_id, field, value] */
     private array $pending = [];
 
+    /** @var array<int, true> Entities created by this import, which have no values yet */
+    private array $newEntityIds = [];
+    /** @var array<int, true> All entities created by this import */
+    private array $createdEntityIds = [];
+
     /** @var array<int, Entity> Entity models we already have, by id */
     private array $entities = [];
 
@@ -53,8 +53,21 @@ class AttributeValueWriter {
 
     public function add(int $entityId, int $attributeId, string $field, mixed $value, ?Entity $entity = null): void {
         $this->pending[] = [$entityId, $attributeId, $field, $value];
-        if(isset($entity)) {
+        if(isset($entity) && !isset($this->createdEntityIds[$entityId])) {
             $this->entities[$entityId] = $entity;
+        }
+    }
+
+    /**
+     * Marks an entity as created by this import. Nobody can have it open
+     * yet, so no EntityDataUpdated is sent for it. With $withoutValues, its
+     * values are inserted without looking for existing ones first (entities
+     * created by Entity::create() may already have values, e.g. serials).
+     */
+    public function markAsCreated(int $entityId, bool $withoutValues): void {
+        $this->createdEntityIds[$entityId] = true;
+        if($withoutValues) {
+            $this->newEntityIds[$entityId] = true;
         }
     }
 
@@ -75,6 +88,7 @@ class AttributeValueWriter {
 
         // Same lookup as firstOrNew() did per value, but once per chunk
         $existing = [];
+        $entityIds = array_values(array_filter($entityIds, fn($id) => !isset($this->newEntityIds[$id])));
         AttributeValue::whereIn('entity_id', $entityIds)
             ->whereIn('attribute_id', $attributeIds)
             ->orderBy('id')
@@ -93,7 +107,7 @@ class AttributeValueWriter {
                     if($attributeValue->isDirty()) {
                         $this->setRelations($attributeValue);
                         $attributeValue->save();
-                        $this->written[$entityId][$attributeId] = $attributeValue;
+                        $this->remember($attributeValue);
                     }
                     continue;
                 }
@@ -118,7 +132,14 @@ class AttributeValueWriter {
         // fillAndInsert() needs the same columns in every row
         $columns = array_unique(array_merge(...array_values(array_map('array_keys', $inserts))));
         $rows = array_map(fn($row) => array_merge(array_fill_keys($columns, null), $row), array_values($inserts));
-        AttributeValue::query()->fillAndInsert($rows);
+        // The values come from the attribute classes in their stored form already.
+        // Only cast columns (geography) need the model to prepare them.
+        $casts = (new AttributeValue)->getCasts();
+        if(count(array_intersect($columns, array_keys($casts))) > 0) {
+            AttributeValue::query()->fillAndInsert($rows);
+        } else {
+            AttributeValue::query()->toBase()->insert($rows);
+        }
 
         // Load the inserted values once, which is what LogsActivity's fresh() does per value
         $existingIds = [];
@@ -127,66 +148,31 @@ class AttributeValueWriter {
                 $existingIds[] = $value->id;
             }
         }
-        $inserted = AttributeValue::whereIn('entity_id', array_unique(array_column($rows, 'entity_id')))
+        $inserted = AttributeValue::withoutGlobalScopes()->whereIn('entity_id', array_unique(array_column($rows, 'entity_id')))
             ->whereIn('attribute_id', array_unique(array_column($rows, 'attribute_id')))
             ->whereNotIn('id', $existingIds)
             ->get()
             ->filter(fn(AttributeValue $value) => isset($inserts["{$value->entity_id}:{$value->attribute_id}"]));
 
-        $this->logCreated($inserted);
+        BulkActivityLogger::logCreated($inserted);
 
         foreach($inserted as $value) {
-            $this->setRelations($value);
-            $this->written[$value->entity_id][$value->attribute_id] = $value;
+            // From now on the entity has values, so later rows must look for them
+            unset($this->newEntityIds[$value->entity_id]);
+            $this->remember($value);
         }
     }
 
     /**
-     * Writes the 'created' activity entries for bulk inserted values the way
-     * LogsActivity would, using the model's own logging options.
+     * Keeps written values for the EntityDataUpdated events. Values of
+     * entities created by this import are not kept, they are not broadcast.
      */
-    private function logCreated($values): void {
-        if(app(ActivityLogStatus::class)->disabled()) {
+    private function remember(AttributeValue $value): void {
+        if(isset($this->createdEntityIds[$value->entity_id])) {
             return;
         }
-
-        $causer = app(CauserResolver::class)->resolve();
-        $batchUuid = LogBatch::getUuid();
-        $now = Carbon::now();
-        $activities = [];
-
-        foreach($values as $value) {
-            $value->activitylogOptions = $value->getActivitylogOptions();
-            // LogsActivity::shouldLogEvent('created'): on create, all attributes are dirty
-            if(count(Arr::except($value->getAttributes(), $value->activitylogOptions->dontLogIfAttributesChangedOnly)) === 0) {
-                continue;
-            }
-
-            $description = $value->getDescriptionForEvent('created');
-            $changes = ['attributes' => AttributeValue::logChanges($value)];
-            if($description == '' || ($value->isLogEmpty($changes) && !$value->activitylogOptions->submitEmptyLogs)) {
-                continue;
-            }
-
-            $activities[] = [
-                'log_name' => $value->getLogNameToUse(),
-                'description' => $description,
-                'event' => 'created',
-                'subject_type' => $value->getMorphClass(),
-                'subject_id' => $value->getKey(),
-                'causer_type' => $causer?->getMorphClass(),
-                'causer_id' => $causer?->getKey(),
-                'properties' => collect($changes),
-                'batch_uuid' => $batchUuid,
-                'created_at' => $now,
-                'updated_at' => $now,
-            ];
-            $value->activitylogOptions = null;
-        }
-
-        foreach(array_chunk($activities, 1000) as $chunk) {
-            ActivitylogServiceProvider::getActivityModelInstance()->newQuery()->fillAndInsert($chunk);
-        }
+        $this->setRelations($value);
+        $this->written[$value->entity_id][$value->attribute_id] = $value;
     }
 
     private function setRelations(AttributeValue $value): void {
@@ -199,11 +185,15 @@ class AttributeValueWriter {
     }
 
     /**
-     * Sends one EntityDataUpdated event per changed entity, once the
-     * import transaction is committed. Nothing is sent on rollback.
+     * Sends one EntityDataUpdated event per changed entity that existed
+     * before the import, once the import transaction is committed.
+     * Nothing is sent on rollback.
      */
     public function broadcastAfterCommit(): void {
         $written = $this->written;
+        if(count($written) === 0) {
+            return;
+        }
         $entities = $this->entities;
         $user = $this->user;
 

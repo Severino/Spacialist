@@ -55,6 +55,22 @@ export const handleBibliographyDeleted = {
     },
 };
 
+export const handleEntitiesImported = {
+    'EntitiesImported': e => {
+        // Only handle event if from different user
+        if(e.user.id == useUserStore().getCurrentUserId) return;
+        useEntityStore().addImportedEntities(e.parents);
+        const message = `${e.count} entities have been imported by '${e.user.nickname}'!`;
+        addToast(message, '', {
+            duration: 2500,
+            autohide: true,
+            channel: 'info',
+            icon: true,
+            simple: true,
+        });
+    },
+};
+
 export const handleEntityCreated = {
     'EntityCreated': e => {
         // Only handle event if from different user

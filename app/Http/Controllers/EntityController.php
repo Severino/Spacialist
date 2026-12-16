@@ -13,6 +13,7 @@ use App\Reference;
 use App\Exceptions\InvalidDataException;
 use App\Import\EntityImporter;
 use App\Import\EntityImportException;
+use App\Import\ImportProgress;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Http\Request;
@@ -469,14 +470,45 @@ class EntityController extends Controller {
         $metadata = json_decode($request->get('metadata'), true);
         $data = json_decode($request->get('data'), true);
 
+        $user = auth()->user();
+        $progressId = $request->get('progress_id');
+        $progress = ImportProgress::isValidId($progressId)
+            ? new ImportProgress($progressId, $user->id, filesize($filepath) ?: 0)
+            : null;
+
         $entityImport = new EntityImporter($metadata, $data);
         try {
-            $changedEntities = $entityImport->import($filepath, auth()->user());
+            $changedEntities = $entityImport->import($filepath, $user, $progress);
         } catch(EntityImportException $e) {
             return response()->json($e->getPayload(), $e->getStatus());
         }
 
-        return response()->json($changedEntities, 201);
+        return response()->json([
+            'entities' => $changedEntities,
+            // so the client can reload the affected parts of the tree
+            'created' => $entityImport->getCreatedPerParent(),
+        ], 201);
+    }
+
+    /**
+     * Progress of a running import of the current user, see ImportProgress.
+     */
+    public function getImportProgress(string $id) {
+        $user = auth()->user();
+        if(!$user->can('entity_create') || !$user->can('entity_write')) {
+            return response()->json([
+                'error' => __('You do not have the permission to import entity data'),
+            ], 403);
+        }
+        if(!ImportProgress::isValidId($id)) {
+            return response()->json(['error' => 'Invalid progress id'], 400);
+        }
+
+        $progress = ImportProgress::get($user->id, $id);
+        if(!isset($progress)) {
+            return response()->json(['error' => 'No import with this progress id'], 404);
+        }
+        return response()->json($progress);
     }
 
     function exportEntityTree($id, Request $request) {

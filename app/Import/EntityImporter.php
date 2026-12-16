@@ -43,8 +43,32 @@ class EntityImporter {
     private ImportResolution $resolver;
     /** @var array<string, ?int> Entity path => id, only valid during import() */
     private array $pathCache = [];
+    /** @var array<string, true> paths that match more than one entity */
+    private array $ambiguousPaths = [];
+    /** @var array<int|string, true> parents whose children are in the path cache */
+    private array $loadedChildPaths = [];
+    /** @var array<int, int> entity id => entity type id (validation) */
+    private array $entityTypeIds = [];
+    /** @var array<int|string, bool> parent type id (or 'root') => allowed (validation) */
+    private array $allowedAsChild = [];
+
+    /**
+     * Lookup caches, valid for one validation or import run.
+     */
+    private function resetCaches(): void {
+        $this->pathCache = [];
+        $this->ambiguousPaths = [];
+        $this->loadedChildPaths = [];
+        $this->entityTypeIds = [];
+        $this->allowedAsChild = [];
+    }
     /** @var array<string, AttributeBase|false> datatype => attribute class */
     private array $attributeClasses = [];
+    private ?ImportProgress $progress = null;
+    /** @var array<string, array{parent_id: ?int, count: int}> */
+    private array $createdPerParent = [];
+    /** Bulk entity creation, when the entity type allows it */
+    private ?EntityCreator $entityCreator = null;
 
 
     public function __construct($metadata, $data) {
@@ -87,6 +111,7 @@ class EntityImporter {
     }
 
     public function validateImportData($filepath) {
+        $this->resetCaches();
         $this->validateStringData('nameColumn', 'name_column');
         $this->validateStringData('entityTypeId', 'entity_type_id');
         $this->validateAttributeData();
@@ -158,18 +183,22 @@ class EntityImporter {
      *         The transaction is rolled back in that case, as it is for any
      *         other exception.
      */
-    public function import(string $filepath, $user): array {
+    public function import(string $filepath, $user, ?ImportProgress $progress = null): array {
         $handle = fopen($filepath, 'r');
-        $this->pathCache = [];
+        $this->resetCaches();
+        $this->progress = $progress;
+        $this->createdPerParent = [];
 
         LogBatch::startBatch();
         DB::beginTransaction();
         try {
             $changedEntities = $this->importRows($handle, $user);
             DB::commit();
+            $this->progress?->phase('done');
             return $changedEntities;
         } catch(Throwable $e) {
             DB::rollBack();
+            $this->progress?->phase('failed', $e->getMessage());
             throw $e;
         } finally {
             fclose($handle);
@@ -231,6 +260,7 @@ class EntityImporter {
         }
 
         $writer = new AttributeValueWriter($user, $attributeModels);
+        $this->entityCreator = EntityCreator::supports((int) $entityTypeId) ? new EntityCreator($user) : null;
 
         // When we have no header row, we need to rewind the file handle
         if(!$hasHeaderRow) {
@@ -311,12 +341,19 @@ class EntityImporter {
 
                     $entityModel = $entity['entity'];
                     $entityId = $entityModel->id;
+                    $parentKey = $entityModel->root_entity_id ?? 'root';
+                    $this->createdPerParent[$parentKey] ??= ['parent_id' => $entityModel->root_entity_id, 'count' => 0];
+                    $this->createdPerParent[$parentKey]['count']++;
+                    $writer->markAsCreated($entityId, isset($this->entityCreator));
                     $this->rememberPath($entityPath, $entityId);
                 }
 
                 $this->addImportedAttributes($writer, $entityId, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $entityModel);
                 $changedEntities[] = $entityId;
-                if($writer->isFull()) {
+                $this->progress?->rows($affectedRows, ftell($handle));
+                if($writer->isFull() || $this->entityCreator?->isFull()) {
+                    // Entities first, the values reference them
+                    $this->entityCreator?->flush();
                     $writer->flush();
                 }
             } catch(EntityImportException $e) {
@@ -342,16 +379,29 @@ class EntityImporter {
             ]);
         }
 
+        $this->progress?->phase('saving');
         try {
+            $this->entityCreator?->flush();
             $writer->flush();
         } catch(Exception $e) {
             $this->abortImport([
                 'error' => $e->getMessage(),
             ]);
         }
+        $this->entityCreator?->broadcastAfterCommit((int) $entityTypeId);
         $writer->broadcastAfterCommit();
 
         return $changedEntities;
+    }
+
+    /**
+     * How many entities the last import() created below which parent
+     * (parent_id null for top-level entities).
+     *
+     * @return array<int, array{parent_id: ?int, count: int}>
+     */
+    public function getCreatedPerParent(): array {
+        return array_values($this->createdPerParent);
     }
 
     /**
@@ -370,10 +420,62 @@ class EntityImporter {
         if(!isset($path)) {
             return null;
         }
-        if(!array_key_exists($path, $this->pathCache)) {
-            $this->pathCache[$path] = Entity::getFromPath($path);
+        if(isset($this->ambiguousPaths[$path])) {
+            throw new AmbiguousValueException("Path '$path' is ambiguous");
         }
-        return $this->pathCache[$path];
+        if(array_key_exists($path, $this->pathCache)) {
+            return $this->pathCache[$path];
+        }
+
+        // Load all children of the parent at once instead of one recursive
+        // query per row. Most rows of an import share a few parents.
+        $pos = strrpos($path, self::PARENT_DELIMITER);
+        $parentPath = $pos === false ? null : substr($path, 0, $pos);
+        try {
+            $parentId = isset($parentPath) ? $this->getEntityIdFromPath($parentPath) : null;
+        } catch(AmbiguousValueException $e) {
+            return $this->pathCache[$path] = Entity::getFromPath($path);
+        }
+        if(isset($parentPath) && $parentId === null) {
+            // Without the parent, the entity can't exist either
+            return $this->pathCache[$path] = null;
+        }
+
+        $this->loadChildPaths($parentPath, $parentId);
+        if(isset($this->ambiguousPaths[$path])) {
+            throw new AmbiguousValueException("Path '$path' is ambiguous");
+        }
+        return $this->pathCache[$path] ??= null;
+    }
+
+    /**
+     * Caches the paths of all children of an entity (or of all top-level
+     * entities), with the same result Entity::getFromPath() has for them.
+     */
+    private function loadChildPaths(?string $parentPath, ?int $parentId): void {
+        $key = $parentId ?? 'root';
+        if(isset($this->loadedChildPaths[$key])) {
+            return;
+        }
+        $this->loadedChildPaths[$key] = true;
+
+        $query = DB::table('entities')->select('id', 'name');
+        $children = isset($parentId)
+            ? $query->where('root_entity_id', $parentId)->get()
+            : $query->whereNull('root_entity_id')->get();
+
+        $idsByPath = [];
+        foreach($children as $child) {
+            $childPath = isset($parentPath) ? $parentPath . self::PARENT_DELIMITER . $child->name : $child->name;
+            $idsByPath[$childPath][] = $child->id;
+        }
+        foreach($idsByPath as $childPath => $ids) {
+            if(count($ids) > 1) {
+                $this->ambiguousPaths[$childPath] = true;
+            } else if(!array_key_exists($childPath, $this->pathCache)) {
+                $this->pathCache[$childPath] = $ids[0];
+            }
+        }
     }
 
     private function rememberPath(string $path, int $entityId): void {
@@ -388,6 +490,10 @@ class EntityImporter {
             } catch(AmbiguousValueException $ave) {
                 throw new Exception($ave->getMessage());
             }
+        }
+
+        if(isset($this->entityCreator)) {
+            return $this->entityCreator->create($entityName, (int) $entityTypeId, $rootEntityId);
         }
 
         return Entity::create([
@@ -512,17 +618,16 @@ class EntityImporter {
         $parentTypeId = null;
         $parentPath = $this->getParentColumn($row);
         if(!empty($parentPath)) {
-            $parentId = Entity::getFromPath($parentPath);
+            $parentId = $this->getEntityIdFromPath($parentPath);
             if($parentId == null) {
                 $this->rowConflict($rowIndex, "entity-importer.parent-entity-does-not-exist", ["entity" => $parentPath]);
                 return false;
             }
 
-            $parent = Entity::find($parentId);
-            $parentTypeId = $parent->entity_type_id;
+            $parentTypeId = $this->entityTypeIds[$parentId] ??= Entity::find($parentId)->entity_type_id;
         }
 
-        $isAllowedAsChild = EntityTypeRelation::isAllowed($parentTypeId, $this->entityTypeId);
+        $isAllowedAsChild = $this->allowedAsChild[$parentTypeId ?? 'root'] ??= EntityTypeRelation::isAllowed($parentTypeId, $this->entityTypeId);
         if(!$isAllowedAsChild) {
             $childTh = EntityType::find($this->entityTypeId)->thesaurus_url;
             $childName = ThConcept::getLabel($childTh);
@@ -620,7 +725,7 @@ class EntityImporter {
 
     private function checkEntityResolution($path): ImportResolutionType {
         try {
-            $id = Entity::getFromPath($path);
+            $id = $this->getEntityIdFromPath($path);
             return $id == null ? ImportResolutionType::CREATE : ImportResolutionType::UPDATE;
         } catch(AmbiguousValueException $e) {
             return ImportResolutionType::CONFLICT;

@@ -36,6 +36,7 @@ import {
     deleteEntityType,
     duplicateEntityType,
     fetchChildren as fetchChildrenApi,
+    fetchTopEntities,
     fetchEntityMetadata,
     getEntity,
     getEntityComments,
@@ -558,6 +559,37 @@ export const useEntityStore = defineStore('entity', {
             const idx = this.selectedEntityUserIds.findIndex(u => u.id == userId);
             if(idx > -1) {
                 this.selectedEntityUserIds.splice(idx, 1);
+            }
+        },
+        /**
+         * Adds entities created in bulk (e.g. by an import) to the tree.
+         * created: [{ parent_id, count }], parent_id null for top-level entities.
+         * Children of parents that are not loaded yet are only counted,
+         * they are fetched when the parent is opened.
+         */
+        async addImportedEntities(created) {
+            for(const { parent_id, count } of created) {
+                if(parent_id === null) {
+                    const topEntities = await fetchTopEntities();
+                    topEntities
+                        .filter(entity => !this.entities[entity.id])
+                        .forEach(entity => this.add(entity));
+                    continue;
+                }
+
+                const parent = this.entities[parent_id];
+                if(!parent) continue;
+
+                if(parent.childrenLoaded) {
+                    // add() counts every new child, so the count stays right
+                    const children = await fetchChildrenApi(parent_id);
+                    children
+                        .filter(entity => !this.entities[entity.id])
+                        .forEach(entity => this.add(entity));
+                } else {
+                    parent.children_count += count;
+                    parent.state.openable = true;
+                }
             }
         },
         async fetchChildren(id, sort = { by: 'rank', dir: 'asc' }) {

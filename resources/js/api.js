@@ -366,9 +366,21 @@ export async function exportEntityTree(root) {
     );
 }
 
-export async function importEntityData(data) {
+export async function importEntityData(data, onUploadProgress = null) {
+    const config = onUploadProgress ? { onUploadProgress } : {};
     return $httpQueue.add(
-        () => http.post(`/entity/import`, data).then(response => response.data).catch(e => { throw e; })
+        () => http.post(`/entity/import`, data, config).then(response => response.data).catch(e => { throw e; })
+    );
+}
+
+// Not queued: it is polled while the import request is still running.
+export async function getEntityImportProgress(progressId) {
+    return http.get(`/entity/import/progress/${progressId}`).then(response => response.data);
+}
+
+export async function fetchTopEntities() {
+    return $httpQueue.add(
+        () => http.get(`/entity/top`).then(response => response.data)
     );
 }
 

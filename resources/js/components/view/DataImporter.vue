@@ -60,6 +60,42 @@
                         {{ t('main.importer.import_settings') }}
                     </header>
                     <div class="card-body overflow-y-auto mh-100">
+                        <div
+                            v-if="state.progress.phase"
+                            class="mb-3"
+                        >
+                            <div class="d-flex justify-content-between small mb-1">
+                                <span>
+                                    {{ t(`main.importer.progress.${state.progress.phase}`) }}
+                                    <span v-if="state.progress.rows > 0">
+                                        &middot; {{ t('main.importer.progress.rows', { cnt: state.progress.rows.toLocaleString() }, state.progress.rows) }}
+                                    </span>
+                                </span>
+                                <span class="font-monospace">
+                                    <i class="fas fa-fw fa-stopwatch" />
+                                    {{ formatDuration(state.progress.elapsedMs) }}
+                                </span>
+                            </div>
+                            <div
+                                class="progress"
+                                role="progressbar"
+                                :aria-valuenow="state.progress.percent"
+                                aria-valuemin="0"
+                                aria-valuemax="100"
+                            >
+                                <div
+                                    class="progress-bar"
+                                    :class="{
+                                        'progress-bar-striped progress-bar-animated': state.uploading,
+                                        'bg-success': state.progress.phase == 'done',
+                                        'bg-danger': state.progress.phase == 'failed',
+                                    }"
+                                    :style="{ width: `${state.progress.percent}%` }"
+                                >
+                                    {{ state.progress.percent }}%
+                                </div>
+                            </div>
+                        </div>
                         <importer-update-state
                             v-if="state.validated"
                             :conflict="state.validationData.conflict"
@@ -163,6 +199,7 @@
     import {
         computed,
         nextTick,
+        onBeforeUnmount,
         onMounted,
         reactive,
         ref,
@@ -182,6 +219,7 @@
     import { useToast } from '@/plugins/toast.js';
 
     import {
+        getEntityImportProgress,
         importEntityData,
         validateEntityData,
     } from '@/api.js';
@@ -425,18 +463,77 @@
                     .finally(_ => state.validating = false);
             };
 
+            // Progress: the upload itself is reported by axios, the import on the
+            // server is polled from the progress endpoint while the request runs.
+            let progressPoll = null;
+            let progressClock = null;
+            const formatDuration = ms => {
+                const seconds = Math.floor((ms || 0) / 1000);
+                const minutes = Math.floor(seconds / 60);
+                return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+            };
+            const stopProgress = _ => {
+                clearInterval(progressPoll);
+                clearInterval(progressClock);
+                progressPoll = null;
+                progressClock = null;
+                if(state.progress.startedAt) {
+                    state.progress.elapsedMs = Date.now() - state.progress.startedAt;
+                }
+            };
+            const startProgress = progressId => {
+                stopProgress();
+                state.progress = {
+                    phase: 'uploading',
+                    percent: 0,
+                    rows: 0,
+                    startedAt: Date.now(),
+                    elapsedMs: 0,
+                };
+                progressClock = setInterval(_ => {
+                    state.progress.elapsedMs = Date.now() - state.progress.startedAt;
+                }, 250);
+                progressPoll = setInterval(_ => {
+                    if(state.progress.phase == 'uploading') return;
+                    getEntityImportProgress(progressId).then(progress => {
+                        // The final state is set by the import response
+                        if(!state.uploading || !['importing', 'saving'].includes(progress.phase)) return;
+                        state.progress.phase = progress.phase;
+                        state.progress.percent = progress.percent;
+                        state.progress.rows = progress.rows;
+                    }).catch(_ => {
+                        // Not started yet or no shared cache, keep the last state
+                    });
+                }, 1000);
+            };
+            const onUploadProgress = event => {
+                if(!event.total) return;
+                if(event.loaded < event.total) {
+                    state.progress.percent = Math.round(100 * event.loaded / event.total);
+                } else if(state.progress.phase == 'uploading') {
+                    state.progress.phase = 'importing';
+                    state.progress.percent = 0;
+                }
+            };
+            onBeforeUnmount(_ => stopProgress());
+
             const upload = _ => {
                 state.uploading = true;
                 const formData = buildFormData();
+                const progressId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+                formData.append('progress_id', progressId);
+                startProgress(progressId);
 
-                importEntityData(formData).then(data => {
+                importEntityData(formData, onUploadProgress).then(data => {
+                    stopProgress();
+                    state.progress.phase = 'done';
+                    state.progress.percent = 100;
+                    state.progress.rows = data.entities.length;
                     state.imported = true;
-                    for(let i = 0; i < data.length; i++) {
-                        entityStore.add(data[i]);
-                    }
+                    entityStore.addImportedEntities(data.created);
                     toast.$toast(t('main.importer.success', {
-                        cnt: data.length
-                    }, data.length), '', {
+                        cnt: data.entities.length
+                    }, data.entities.length), '', {
                         duration: 2500,
                         autohide: true,
                         channel: 'success',
@@ -444,6 +541,8 @@
                         simple: true,
                     });
                 }).catch(axiosError => {
+                    stopProgress();
+                    state.progress.phase = 'failed';
                     handleUnhandledErrors(axiosError, (e) => {
                         showImportError({
                             message: e.response.data.error,
@@ -497,8 +596,10 @@
             };
 
             const resetImport = _ => {
+                stopProgress();
                 state.uploading = false;
                 state.imported = false;
+                state.progress = { phase: '', percent: 0, rows: 0, startedAt: null, elapsedMs: 0 };
             };
 
             const resetValidation = _ => {
@@ -560,6 +661,13 @@
                 csvTableCollapsed: computed(_ => state.fileLoaded && !csvTableRef.value?.csvSettings?.showPreview),
                 uploading: false,
                 imported: false,
+                progress: {
+                    phase: '',
+                    percent: 0,
+                    rows: 0,
+                    startedAt: null,
+                    elapsedMs: 0,
+                },
                 validating: false,
                 validated: false,
                 validationErrors: [],
@@ -609,6 +717,7 @@
                 addFile,
                 cancelImport,
                 extractColumns,
+                formatDuration,
                 onAttributeMappingSelected,
                 onEntityTypeSelected,
                 onNameColumnChanged,
