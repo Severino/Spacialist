@@ -11,7 +11,11 @@ use App\Events\EntitiesImported;
 use App\Events\EntityCreated;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestDox;
 use Spatie\Activitylog\Models\Activity;
+use Tests\Permission;
+use Tests\ResponseTester;
 use Tests\TestCase;
 use Illuminate\Http\UploadedFile;
 
@@ -1343,5 +1347,245 @@ class ApiDataImporterTest extends TestCase {
             ->assertStatus(404);
         $this->userRequest()->get('/api/v1/entity/import/progress/bad!')
             ->assertStatus(400);
+    }
+
+    /**
+     *
+     * Entities with the same name at different levels
+     *
+     */
+
+    private function importTopLevel(array $rows, bool $withParentColumn) {
+        $header = $withParentColumn ? ['name', 'parent', 'Notizen'] : ['name', 'Notizen'];
+        return $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile(array_merge([$header], $rows)),
+            'data' => $this->getData(
+                parentColumn: $withParentColumn ? 'parent' : null,
+                entityTypeId: 3,
+                attributes: [13 => 'Notizen'],
+            ),
+            'metadata' => $this->getMetaData(),
+        ]);
+    }
+
+    public function testDataImportWithoutParentColumnDoesNotUpdateNestedEntityWithSameName() {
+        // 'Befund 1' only exists below 'Site A'
+        $nestedId = Entity::getFromPath('Site A\\\\Befund 1');
+        $this->assertNotNull($nestedId);
+
+        $this->importTopLevel([['Befund 1', 'top-level note']], false)->assertStatus(201);
+
+        $topLevel = Entity::whereNull('root_entity_id')->where('name', 'Befund 1')->sole();
+        $this->assertNotEquals($nestedId, $topLevel->id);
+        $this->assertEquals('top-level note', AttributeValue::where('entity_id', $topLevel->id)->where('attribute_id', 13)->sole()->str_val);
+        $this->assertEquals(0, AttributeValue::where('entity_id', $nestedId)->where('attribute_id', 13)->count());
+        $this->assertEquals(1, Entity::find($nestedId)->root_entity_id);
+    }
+
+    public function testDataImportWithEmptyParentDoesNotUpdateNestedEntityWithSameName() {
+        $nestedId = Entity::getFromPath('Site A\\\\Befund 1');
+
+        $this->importTopLevel([['Befund 1', '', 'top-level note']], true)->assertStatus(201);
+
+        $this->assertEquals(1, Entity::whereNull('root_entity_id')->where('name', 'Befund 1')->count());
+        $this->assertEquals(0, AttributeValue::where('entity_id', $nestedId)->where('attribute_id', 13)->count());
+    }
+
+    public function testDataImportWithoutParentUpdatesTopLevelEntityWithSameName() {
+        $siteId = Entity::getFromPath('Site A');
+        $entitiesBefore = Entity::count();
+
+        $this->importTopLevel([['Site A', 'site note']], false)->assertStatus(201);
+
+        $this->assertEquals($entitiesBefore, Entity::count());
+        $this->assertEquals('site note', AttributeValue::where('entity_id', $siteId)->where('attribute_id', 13)->sole()->str_val);
+    }
+
+    public function testDataImportWithPartialPathDoesNotMatchNestedEntity() {
+        // 'Befund 1\\Inv. 1234' is the end of 'Site A\\Befund 1\\Inv. 1234', but not a full path
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([
+                ['name', 'parent', 'Notizen'],
+                ['Inv. 1234', 'Befund 1', 'note'],
+            ]),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 5, attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(),
+        ])->assertStatus(400);
+
+        $this->assertEquals(0, AttributeValue::where('entity_id', Entity::getFromPath('Site A\\\\Befund 1\\\\Inv. 1234'))->where('attribute_id', 13)->count());
+    }
+
+    public function testValidationWithoutParentCountsNestedEntityWithSameNameAsCreate() {
+        $this->userRequest()->post('/api/v1/entity/import/validate', [
+            'file' => $this->createCSVFile([['name', 'Notizen'], ['Befund 1', 'note'], ['Site A', 'note']]),
+            'data' => $this->getData(entityTypeId: 3, attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(),
+        ])
+            ->assertStatus(200)
+            ->assertJson([
+                'errors' => [],
+                'summary' => ['create' => 1, 'update' => 1, 'conflict' => 0],
+            ]);
+    }
+
+    /**
+     *
+     * Import variants and edge cases
+     *
+     */
+
+    private function importFindsBelowSiteA(array $rows, array $attributes = [12 => 'Gewicht', 18 => 'Lagerstätte']) {
+        // Type 6 is allowed below type 3 ('Site A')
+        return $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile($rows),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 6, attributes: $attributes),
+            'metadata' => $this->getMetaData(),
+        ]);
+    }
+
+    public function testDataImportWithoutHeaderRow() {
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([
+                ['Import Root', '', 'root note'],
+                ['Import Child', 'Import Root', 'child note'],
+            ]),
+            'data' => $this->getData(name: '#1', parentColumn: '#2', entityTypeId: 3, attributes: [13 => '#3']),
+            'metadata' => $this->getMetaData(hasHeaderRow: false),
+        ])->assertStatus(201);
+
+        $childId = Entity::getFromPath('Import Root\\\\Import Child');
+        $this->assertNotNull($childId);
+        $this->assertEquals('child note', AttributeValue::where('entity_id', $childId)->where('attribute_id', 13)->sole()->str_val);
+    }
+
+    public function testDataImportWithSemicolonDelimiter() {
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([
+                ['name', 'parent', 'Notizen'],
+                ['Import Root', '', 'a, b, c'],
+            ], ';'),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 3, attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(delimiter: ';'),
+        ])->assertStatus(201);
+
+        $this->assertEquals('a, b, c', AttributeValue::where('entity_id', Entity::getFromPath('Import Root'))->where('attribute_id', 13)->sole()->str_val);
+    }
+
+    public function testDataImportConvertsValuesWithAttributeClasses() {
+        $this->importFindsBelowSiteA([
+            ['name', 'parent', 'Gewicht', 'Lagerstätte'],
+            ['Find 1', 'Site A', '12.5', 'Site A\\\\Befund 1'],
+        ])->assertStatus(201);
+
+        $findId = Entity::getFromPath('Site A\\\\Find 1');
+        $this->assertEquals(12.5, AttributeValue::where('entity_id', $findId)->where('attribute_id', 12)->sole()->dbl_val);
+        $this->assertEquals(Entity::getFromPath('Site A\\\\Befund 1'), AttributeValue::where('entity_id', $findId)->where('attribute_id', 18)->sole()->entity_val);
+    }
+
+    public function testDataImportInvalidValueReportsRowAndColumn() {
+        $response = $this->importFindsBelowSiteA([
+            ['name', 'parent', 'Gewicht', 'Lagerstätte'],
+            ['Find 1', 'Site A', '1.5', ''],
+            ['Find 2', 'Site A', 'heavy', ''],
+        ])->assertStatus(400);
+
+        $response->assertJson([
+            'data' => [
+                'count' => 2,
+                'entry' => 'Find 2',
+                'on_index' => 3,
+                'on_value' => 'heavy',
+                'on_name' => 'Gewicht',
+            ],
+        ]);
+        $this->assertNull(Entity::getFromPath('Site A\\\\Find 1'));
+    }
+
+    public function testDataImportEmptyCellKeepsExistingValue() {
+        $this->postNestedImport([['Import Root', '', 'first note']])->assertStatus(201);
+        $this->postNestedImport([['Import Root', '', '']])->assertStatus(201);
+
+        $this->assertEquals('first note', AttributeValue::where('entity_id', Entity::getFromPath('Import Root'))->where('attribute_id', 13)->sole()->str_val);
+    }
+
+    public function testDataImportSameEntityTwiceInFileKeepsLastValue() {
+        $this->postNestedImport([
+            ['Import Root', '', 'first note'],
+            ['Import Root', '', 'second note'],
+        ])->assertStatus(201);
+
+        $rootId = Entity::whereNull('root_entity_id')->where('name', 'Import Root')->sole()->id;
+        $this->assertEquals('second note', AttributeValue::where('entity_id', $rootId)->where('attribute_id', 13)->sole()->str_val);
+    }
+
+    public function testDataImportFailsForUnknownParent() {
+        $this->postNestedImport([
+            ['Import Child', 'Does not exist', 'note'],
+        ])
+            ->assertStatus(400)
+            ->assertJson([
+                'error' => 'Parent entity does not exist',
+                'data' => ['on_value' => 'Does not exist'],
+            ]);
+    }
+
+    public function testDataImportFailsForAmbiguousParent() {
+        $this->actingAs($this->user);
+        Entity::create(['name' => 'Twin'], 3, $this->user, 1);
+        Entity::create(['name' => 'Twin'], 3, $this->user, 1);
+
+        $this->postNestedImport([
+            ['Import Child', 'Site A\\\\Twin', 'note'],
+        ])
+            ->assertStatus(400)
+            ->assertJson(['error' => "Path 'Site A\\\\Twin' is ambiguous"]);
+        $this->assertEquals(0, Entity::where('name', 'Import Child')->count());
+    }
+
+    public function testDataImportAcrossSeveralChunks() {
+        // More rows and values than fit into one chunk of the entity and value writers
+        $rows = [['name', 'parent', 'Notizen', 'Aufbewahrung']];
+        for($i = 1; $i <= 1100; $i++) {
+            $rows[] = ["Chunk $i", 'Site B', "note $i", "place $i"];
+        }
+
+        $response = $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile($rows),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 3, attributes: [13 => 'Notizen', 19 => 'Aufbewahrung']),
+            'metadata' => $this->getMetaData(),
+        ])->assertStatus(201);
+
+        $siteB = Entity::getFromPath('Site B');
+        $ids = $response->json('entities');
+        $this->assertCount(1100, $ids);
+        $this->assertEquals([['parent_id' => $siteB, 'count' => 1100]], $response->json('created'));
+        $this->assertEquals(2200, AttributeValue::whereIn('entity_id', $ids)->count());
+        $this->assertEquals('note 1100', AttributeValue::where('entity_id', Entity::getFromPath('Site B\\\\Chunk 1100'))->where('attribute_id', 13)->sole()->str_val);
+
+        // Ranks continue after the existing child of 'Site B', without gaps
+        $ranks = Entity::whereIn('id', $ids)->orderBy('rank')->pluck('rank')->all();
+        $this->assertEquals(range(2, 1101), $ranks);
+        $this->assertEquals(1100, Activity::where('subject_type', (new Entity)->getMorphClass())->whereIn('subject_id', $ids)->count());
+    }
+
+    /**
+     *
+     * Permissions
+     *
+     */
+
+    #[DataProvider('permissions')]
+    #[TestDox('[[PROVIDER]] Routes Without Permissions')]
+    public function testWithoutPermission($permission) {
+        (new ResponseTester($this))->testMissingPermission($permission);
+    }
+
+    public static function permissions() {
+        $message = 'You do not have the permission to import entity data';
+        return [
+            "POST   /api/v1/entity/import" => Permission::for("post", "/api/v1/entity/import", $message),
+            "POST   /api/v1/entity/import/validate" => Permission::for("post", "/api/v1/entity/import/validate", $message),
+            "GET    /api/v1/entity/import/progress/abcdefgh" => Permission::for("get", "/api/v1/entity/import/progress/abcdefgh", $message),
+        ];
     }
 }
