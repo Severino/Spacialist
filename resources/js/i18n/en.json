@@ -1018,6 +1018,11 @@
             "title": "Data-Importer",
             "entity_settings": "Entity Settings",
             "attribute_mapping": "Attribute Mapping",
+                "mapping": {
+                    "missing": "No mapping missing | 1 mapping missing | {cnt} mappings missing",
+                    "guess": "Guess",
+                    "guess_info": "Map the remaining attributes to the columns with the most similar names"
+                },
             "import_settings": "Import-Settings",
             "upload_csv_info": "Select a CSV file to import data.",
             "drop_csv_file": "Drop CSV file here",

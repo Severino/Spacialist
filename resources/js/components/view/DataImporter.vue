@@ -35,8 +35,44 @@
                 </div>
                 <div class="card overflow-y-auto">
                     <header :class="cardHeaderClasses">
-                        {{ t('main.importer.attribute_mapping') }}
-                        <div class="toolbox" />
+                        <span>
+                            {{ t('main.importer.attribute_mapping') }}
+                            <span
+                                v-if="state.fileLoaded && mappingCount.total > 0"
+                                class="badge ms-1"
+                                :class="mappingCount.missing > 0 ? 'text-bg-warning' : 'text-bg-success'"
+                                :title="t('main.importer.mapping.missing', { cnt: mappingCount.missing }, mappingCount.missing)"
+                            >
+                                {{ mappingCount.mapped }} / {{ mappingCount.total }}
+                            </span>
+                            <span
+                                v-if="state.fileLoaded && mappingCount.missing > 0"
+                                class="small text-body-secondary ms-1"
+                            >
+                                {{ t('main.importer.mapping.missing', { cnt: mappingCount.missing }, mappingCount.missing) }}
+                            </span>
+                        </span>
+                        <div class="toolbox btn-group">
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-outline-primary"
+                                :disabled="!canEditMapping"
+                                :title="t('main.importer.mapping.guess_info')"
+                                @click="guessAttributeMapping()"
+                            >
+                                <i class="fas fa-fw fa-magic" />
+                                {{ t('main.importer.mapping.guess') }}
+                            </button>
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-outline-danger"
+                                :disabled="!canEditMapping || mappingCount.mapped == 0"
+                                @click="clearAttributeMapping()"
+                            >
+                                <i class="fas fa-fw fa-times" />
+                                {{ t('global.clear') }}
+                            </button>
+                        </div>
                     </header>
                     <div class="card-body overflow-y-auto mh-100">
                         <EntityAttributeMapping
@@ -208,7 +244,7 @@
 
     import useEntityStore from '@/bootstrap/stores/entity.js';
 
-    import { stringSimilarity } from 'string-similarity-js';
+    import { distance } from 'fastest-levenshtein';
 
     import EntityAttributeMapping from '@/components/tools/importer/EntityAttributeMapping.vue';
     import EntityImporterSettings from '@/components/tools/importer/EntityImporterSettings.vue';
@@ -315,7 +351,25 @@
 
             };
 
-            const minimumGuessScore = 0.5;
+            // Columns are guessed when their name is at least this similar
+            // (1 = same name, 0 = nothing in common)
+            const minimumGuessScore = 0.6;
+
+            const normalizeColumnName = name => String(name ?? '').trim().toLocaleLowerCase();
+
+            /**
+             * Similarity of two names from their Levenshtein distance, relative
+             * to the longer name. Case and surrounding whitespace are ignored.
+             */
+            const nameSimilarity = (a, b) => {
+                a = normalizeColumnName(a);
+                b = normalizeColumnName(b);
+                const length = Math.max(a.length, b.length);
+                if(length === 0) {
+                    return 0;
+                }
+                return 1 - distance(a, b) / length;
+            };
 
             const guessFrom = function (arr, target) {
                 const bestMatch = {
@@ -323,7 +377,7 @@
                     score: 0,
                 };
                 for(const col of arr) {
-                    const score = stringSimilarity(target, col);
+                    const score = nameSimilarity(target, col);
                     if(score > bestMatch.score) {
                         bestMatch.col = col;
                         bestMatch.score = score;
@@ -358,7 +412,7 @@
                         bestGuess = guess;
                     }
                 }
-                if(bestGuess.col && bestGuess.score > minimumGuessScore) {
+                if(bestGuess.col && bestGuess.score >= minimumGuessScore) {
                     reactive[key] = bestGuess.col;
                     callback(bestGuess.col);
                 }
@@ -374,21 +428,64 @@
                 guessEntitySetting(entitySettings, 'entityParent', ['parent', 'path'], onParentColumnChanged);
             };
 
+            /**
+             * Maps the unmapped attributes to the columns with the most similar
+             * name. The best pairs are taken first and each column is used only
+             * once, also the name and parent columns are left out.
+             */
             const guessAttributeMapping = _ => {
+                const usedColumns = new Set([
+                    entitySettings.entityName,
+                    entitySettings.entityParent,
+                    ...Object.values(attributeSettings.mapping),
+                ].filter(col => !!col));
+
+                const candidates = [];
                 for(const attr of state.availableAttributes) {
                     if(attributeSettings.mapping[attr.id]) {
                         continue;
                     }
 
                     const name = translateConcept(attr.thesaurus_url);
-                    const bestGuess = guessFrom(state.availableColumns, name);
-
-                    if(bestGuess.col && bestGuess.score > minimumGuessScore) {
-                        attributeSettings.mapping[attr.id] = bestGuess.col;
-                        onAttributeMappingSelected(attr.id, bestGuess.col);
+                    for(const col of state.availableColumns) {
+                        if(usedColumns.has(col)) {
+                            continue;
+                        }
+                        const score = nameSimilarity(name, col);
+                        if(score >= minimumGuessScore) {
+                            candidates.push({ attr, col, score });
+                        }
                     }
                 }
+
+                candidates.sort((a, b) => b.score - a.score);
+                for(const { attr, col } of candidates) {
+                    if(attributeSettings.mapping[attr.id] || usedColumns.has(col)) {
+                        continue;
+                    }
+                    attributeSettings.mapping[attr.id] = col;
+                    usedColumns.add(col);
+                    onAttributeMappingSelected(attr.id, col);
+                }
             };
+
+            const clearAttributeMapping = _ => {
+                resetAttributeSettings();
+            };
+
+            const mappingCount = computed(_ => {
+                const total = state.availableAttributes.length;
+                const mapped = state.availableAttributes.filter(attr => !!attributeSettings.mapping[attr.id]).length;
+                return {
+                    mapped,
+                    total,
+                    missing: total - mapped,
+                };
+            });
+
+            const canEditMapping = computed(_ => {
+                return state.fileLoaded && !!entitySettings.entityType && !state.inputsDissabled;
+            });
 
             const onEntityTypeSelected = e => {
                 if(!e || isNaN(e.id)) {
@@ -732,6 +829,10 @@
                 canImport,
                 canValidate,
                 cardHeaderClasses,
+                canEditMapping,
+                clearAttributeMapping,
+                guessAttributeMapping,
+                mappingCount,
                 addFile,
                 cancelImport,
                 extractColumns,
