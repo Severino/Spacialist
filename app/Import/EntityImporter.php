@@ -21,6 +21,8 @@ use App\ThConcept;
 use Exception;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
+use Spatie\Activitylog\Facades\LogBatch;
+use Throwable;
 
 enum Action {
     case CREATE;
@@ -39,6 +41,8 @@ class EntityImporter {
     private string $nameColumn;
     private ?string $parentColumn = null;
     private ImportResolution $resolver;
+    /** @var array<string, ?int> Entity path => id, only valid during import() */
+    private array $pathCache = [];
 
 
     public function __construct($metadata, $data) {
@@ -143,13 +147,35 @@ class EntityImporter {
      * database transaction. Entities that do not exist yet are created,
      * existing ones get their mapped attribute values set or updated.
      *
+     * All activity log entries of one import share one batch uuid.
+     * Broadcasts are deferred by the model observers until the transaction
+     * is committed, so nothing is sent for an import that is rolled back.
+     *
      * @return array The ids of all created or updated entities.
      * @throws EntityImportException When the import has to be aborted.
-     *         The transaction is rolled back in that case.
+     *         The transaction is rolled back in that case, as it is for any
+     *         other exception.
      */
     public function import(string $filepath, $user): array {
         $handle = fopen($filepath, 'r');
+        $this->pathCache = [];
 
+        LogBatch::startBatch();
+        DB::beginTransaction();
+        try {
+            $changedEntities = $this->importRows($handle, $user);
+            DB::commit();
+            return $changedEntities;
+        } catch(Throwable $e) {
+            DB::rollBack();
+            throw $e;
+        } finally {
+            fclose($handle);
+            LogBatch::endBatch();
+        }
+    }
+
+    private function importRows($handle, $user): array {
         $hasHeaderRow = $this->metadata['has_header_row'];
         $delimiter = $this->metadata['delimiter'];
 
@@ -162,9 +188,8 @@ class EntityImporter {
         $hasParent = false;
         $attributeIdToColumnIdxMapping = [];
         $attributeTypes = [];
+        $attributeModels = [];
         $changedEntities = [];
-
-        DB::beginTransaction();
 
         $affectedRows = 0;
         $parentIdx = null;
@@ -189,7 +214,8 @@ class EntityImporter {
                     foreach($attributesMapping as $id => $a) {
                         if($a == $columnName) {
                             $attributeIdToColumnIdxMapping[$id] = $i;
-                            $attributeTypes[$id] = Attribute::findOrFail($id)->datatype;
+                            $attributeModels[$id] = Attribute::findOrFail($id);
+                            $attributeTypes[$id] = $attributeModels[$id]->datatype;
                             break;
                         }
                     }
@@ -238,7 +264,7 @@ class EntityImporter {
                 $errorResponseData->on_value = $row[$parentIdx];
 
                 try {
-                    $parentEntity = Entity::getFromPath($rootEntityPath);
+                    $parentEntity = $this->getEntityIdFromPath($rootEntityPath);
                     if(!isset($parentEntity)) {
                         $this->abortImport([
                             'error' => __('Parent entity does not exist'),
@@ -254,7 +280,7 @@ class EntityImporter {
             }
 
             try {
-                $entityId = Entity::getFromPath($entityPath);
+                $entityId = $this->getEntityIdFromPath($entityPath);
             } catch(AmbiguousValueException $ave) {
                 $this->abortImport([
                     'error' => __($ave->getMessage()),
@@ -262,6 +288,7 @@ class EntityImporter {
                 ]);
             }
 
+            $entityModel = null;
             try {
                 if($entityId == null) {
                     $entity = $this->createImportedEntity($entityName, $rootEntityPath, $entityTypeId, $user);
@@ -278,10 +305,12 @@ class EntityImporter {
                         ], $entity['code']);
                     }
 
-                    $entityId = $entity['entity']->id;
+                    $entityModel = $entity['entity'];
+                    $entityId = $entityModel->id;
+                    $this->rememberPath($entityPath, $entityId);
                 }
 
-                $this->setOrUpdateImportedAttributes($entityId, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $user);
+                $this->setOrUpdateImportedAttributes($entityId, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $attributeModels, $user, $entityModel);
                 $changedEntities[] = $entityId;
             } catch(EntityImportException $e) {
                 throw $e;
@@ -306,24 +335,40 @@ class EntityImporter {
             ]);
         }
 
-        fclose($handle);
-        DB::commit();
         return $changedEntities;
     }
 
     /**
-     * Rolls back the running import transaction and aborts the import.
+     * Aborts the import. import() rolls the transaction back.
      */
     private function abortImport(array $payload, int $status = 400): never {
-        DB::rollBack();
         throw new EntityImportException($payload, $status);
+    }
+
+    /**
+     * Entity::getFromPath() with a cache for the duration of one import.
+     * Entities created by the import are added by rememberPath(), so later
+     * rows can refer to them without another lookup.
+     */
+    private function getEntityIdFromPath(?string $path): ?int {
+        if(!isset($path)) {
+            return null;
+        }
+        if(!array_key_exists($path, $this->pathCache)) {
+            $this->pathCache[$path] = Entity::getFromPath($path);
+        }
+        return $this->pathCache[$path];
+    }
+
+    private function rememberPath(string $path, int $entityId): void {
+        $this->pathCache[$path] = $entityId;
     }
 
     private function createImportedEntity($entityName, ?string $rootEntityPath, $entityTypeId, $user) {
         $rootEntityId = null;
         if(isset($rootEntityPath)) {
             try {
-                $rootEntityId = Entity::getFromPath($rootEntityPath);
+                $rootEntityId = $this->getEntityIdFromPath($rootEntityPath);
             } catch(AmbiguousValueException $ave) {
                 throw new Exception($ave->getMessage());
             }
@@ -334,7 +379,7 @@ class EntityImporter {
         ], $entityTypeId, $user, $rootEntityId);
     }
 
-    private function setOrUpdateImportedAttributes($entity_id, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $user) {
+    private function setOrUpdateImportedAttributes($entity_id, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $attributeModels, $user, ?Entity $entity = null) {
         foreach($attributeIdToColumnIdxMapping as $key => $colIdx) {
             $aid = intval($key);
             $type = $attributeTypes[$aid];
@@ -345,6 +390,12 @@ class EntityImporter {
             ], [
                 'user_id' => $user->id,
             ]);
+            // Hand over the models we already have, so the observers and the
+            // broadcast events don't load them again for every value.
+            $attrVal->setRelation('attribute', $attributeModels[$aid]);
+            if(isset($entity)) {
+                $attrVal->setRelation('entity', $entity);
+            }
             try {
                 $setValue = $attrVal->setValueFromRaw($row[$colIdx], $type);
             } catch(InvalidDataException $e) {

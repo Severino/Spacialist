@@ -7,6 +7,7 @@ use App\Events\AttributeValueCreated;
 use App\Events\AttributeValueDeleted;
 use App\Events\AttributeValueUpdated;
 use Illuminate\Broadcasting\BroadcastException;
+use Illuminate\Support\Facades\DB;
 
 class EntityAttributeObserver {
     /**
@@ -18,18 +19,24 @@ class EntityAttributeObserver {
      *
      */
     public function saved(AttributeValue $attributeValue) : void {
-        try {
-            $user = auth()->user();
-            if($attributeValue->wasRecentlyCreated) {
-                broadcast(new AttributeValueCreated($attributeValue, $user))->toOthers();
-            } else {
-                broadcast(new AttributeValueUpdated($attributeValue, $user))->toOthers();
+        $user = auth()->user();
+        $wasRecentlyCreated = $attributeValue->wasRecentlyCreated;
+
+        // Broadcast only once the surrounding transaction is committed (or right
+        // away when there is none), so clients never hear about rolled back data.
+        DB::afterCommit(function() use ($attributeValue, $user, $wasRecentlyCreated) {
+            try {
+                if($wasRecentlyCreated) {
+                    broadcast(new AttributeValueCreated($attributeValue, $user))->toOthers();
+                } else {
+                    broadcast(new AttributeValueUpdated($attributeValue, $user))->toOthers();
+                }
+            } catch(BroadcastException $e) {
+                if(env('APP_DEBUG')) {
+                    info("BroadcastException while handling saved() event in EntityAttributeObserver");
+                }
             }
-        } catch(BroadcastException $e) {
-            if(env('APP_DEBUG')) {
-                info("BroadcastException while handling saved() event in EntityAttributeObserver");
-            }
-        }
+        });
     }
 
     /**

@@ -2,7 +2,14 @@
 
 namespace Tests\Feature;
 
+use App\AttributeValue;
 use App\Entity;
+use App\Events\AttributeValueCreated;
+use App\Events\AttributeValueUpdated;
+use App\Events\EntityCreated;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
+use Spatie\Activitylog\Models\Activity;
 use Tests\TestCase;
 use Illuminate\Http\UploadedFile;
 
@@ -1062,5 +1069,115 @@ class ApiDataImporterTest extends TestCase {
             'metadata' => $this->getMetaData(),
         ])
             ->assertStatus(201);
+    }
+
+    /**
+     *
+     * Import transaction, activity log and broadcasting
+     *
+     */
+
+    private function postNestedImport(array $rows) {
+        return $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile(array_merge([['name', 'parent', 'Notizen']], $rows)),
+            'data' => $this->getData(
+                parentColumn: 'parent',
+                entityTypeId: 3,
+                attributes: [13 => 'Notizen'],
+            ),
+            'metadata' => $this->getMetaData(),
+        ]);
+    }
+
+    public function testDataImportCanUseParentCreatedEarlierInSameFile() {
+        $this->postNestedImport([
+            ['Import Root', '', 'root note'],
+            ['Import Child', 'Import Root', 'child note'],
+        ])->assertStatus(201);
+
+        $rootId = Entity::getFromPath('Import Root');
+        $childId = Entity::getFromPath('Import Root\\\\Import Child');
+        $this->assertNotNull($rootId);
+        $this->assertNotNull($childId);
+        $this->assertEquals($rootId, Entity::find($childId)->root_entity_id);
+    }
+
+    public function testDataImportWritesActivityLogInOneBatch() {
+        $activityBefore = Activity::max('id') ?? 0;
+
+        $response = $this->postNestedImport([
+            ['Import Root', '', 'root note'],
+            ['Import Child', 'Import Root', 'child note'],
+        ])->assertStatus(201);
+
+        $entityIds = $response->json();
+        $valueIds = AttributeValue::whereIn('entity_id', $entityIds)->pluck('id')->all();
+        $activities = Activity::where('id', '>', $activityBefore)->get();
+
+        // One "created" entry per entity and per attribute value, as LogsActivity writes them
+        foreach($entityIds as $id) {
+            $this->assertEquals(1, $activities->where('subject_type', (new Entity)->getMorphClass())->where('subject_id', $id)->where('event', 'created')->count());
+        }
+        foreach($valueIds as $id) {
+            $this->assertEquals(1, $activities->where('subject_type', (new AttributeValue)->getMorphClass())->where('subject_id', $id)->where('event', 'created')->count());
+        }
+
+        $batchUuids = $activities->pluck('batch_uuid')->unique();
+        $this->assertCount(1, $batchUuids);
+        $this->assertNotNull($batchUuids->first());
+        $this->assertEquals($this->user->id, $activities->first()->causer_id);
+    }
+
+    public function testDataImportBroadcastsOnlyAfterCommit() {
+        // RefreshDatabase runs each test inside a transaction, so this is the
+        // level outside of the import's own transaction.
+        $outsideLevel = DB::transactionLevel();
+        $dispatchedAtLevel = [];
+        foreach([EntityCreated::class, AttributeValueCreated::class, AttributeValueUpdated::class] as $event) {
+            Event::listen($event, function($e) use (&$dispatchedAtLevel) {
+                $dispatchedAtLevel[] = [get_class($e), DB::transactionLevel()];
+            });
+        }
+
+        $this->postNestedImport([
+            ['Import Root', '', 'root note'],
+            ['Import Child', 'Import Root', 'child note'],
+        ])->assertStatus(201);
+
+        $classes = array_count_values(array_column($dispatchedAtLevel, 0));
+        $this->assertEquals(2, $classes[EntityCreated::class] ?? 0);
+        $this->assertEquals(2, $classes[AttributeValueCreated::class] ?? 0);
+        foreach($dispatchedAtLevel as [$class, $level]) {
+            $this->assertEquals($outsideLevel, $level, "$class was broadcast inside the import transaction.");
+        }
+    }
+
+    public function testDataImportRollsBackEverythingOnFailure() {
+        Event::fake([EntityCreated::class, AttributeValueCreated::class, AttributeValueUpdated::class]);
+
+        $levelBefore = DB::transactionLevel();
+        $entitiesBefore = Entity::count();
+        $valuesBefore = AttributeValue::count();
+        $activitiesBefore = Activity::count();
+
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([
+                ['name', 'parent', 'Abmessungen'],
+                ['imported', 'Site A', '1;2;3;cm'],
+                ['imported 2', 'Site A', 'not a dimension'],
+            ]),
+            'data' => $this->getDimensionsData(),
+            'metadata' => $this->getMetaData(),
+        ])->assertStatus(400);
+
+        $this->assertEquals($levelBefore, DB::transactionLevel(), 'The import transaction was not closed.');
+        $this->assertEquals($entitiesBefore, Entity::count());
+        $this->assertEquals($valuesBefore, AttributeValue::count());
+        $this->assertEquals($activitiesBefore, Activity::count());
+        $this->assertNull(Entity::getFromPath('Site A\\\\imported'));
+
+        Event::assertNotDispatched(EntityCreated::class);
+        Event::assertNotDispatched(AttributeValueCreated::class);
+        Event::assertNotDispatched(AttributeValueUpdated::class);
     }
 }
