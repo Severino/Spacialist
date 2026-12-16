@@ -1113,23 +1113,24 @@ class ApiDataImporterTest extends TestCase {
         ])->assertStatus(201);
 
         $entityIds = $response->json('entities');
-        $valueIds = AttributeValue::whereIn('entity_id', $entityIds)->pluck('id')->all();
         $activities = Activity::where('id', '>', $activityBefore)->get();
 
-        // One "created" entry per entity and per attribute value, as LogsActivity writes them
+        // One entry per entity (with its values), none per attribute value
+        $this->assertCount(2, $activities);
+        $this->assertEquals(0, $activities->where('subject_type', (new AttributeValue)->getMorphClass())->count());
         foreach($entityIds as $id) {
             $this->assertEquals(1, $activities->where('subject_type', (new Entity)->getMorphClass())->where('subject_id', $id)->where('event', 'created')->count());
         }
-        foreach($valueIds as $id) {
-            $this->assertEquals(1, $activities->where('subject_type', (new AttributeValue)->getMorphClass())->where('subject_id', $id)->where('event', 'created')->count());
-        }
+
+        $root = $activities->firstWhere('subject_id', $entityIds[0]);
+        $this->assertEquals('Import Root', $root->properties['attributes']['name']);
+        $this->assertEquals(['13' => 'root note'], $root->properties['values']);
 
         $batchUuids = $activities->pluck('batch_uuid')->unique();
         $this->assertCount(1, $batchUuids);
         $this->assertNotNull($batchUuids->first());
         $this->assertEquals($this->user->id, $activities->first()->causer_id);
     }
-
     public function testDataImportBroadcastsOnlyAfterCommit() {
         // RefreshDatabase runs each test inside a transaction, so this is the
         // level outside of the import's own transaction.
@@ -1249,35 +1250,24 @@ class ApiDataImporterTest extends TestCase {
         $this->assertNull(Entity::getFromPath('Not a root'));
     }
 
-    public function testDataImportActivityMatchesRegularSave() {
-        $response = $this->postNestedImport([
-            ['Import Root', '', 'root note'],
+    public function testDataImportActivityOfExistingEntityWithNewValues() {
+        // 'Site A' exists without a value for attribute 13 (Notizen)
+        $siteId = Entity::getFromPath('Site A');
+        AttributeValue::where('entity_id', $siteId)->where('attribute_id', 13)->delete();
+        $activityBefore = Activity::max('id') ?? 0;
+
+        $this->postNestedImport([
+            ['Site A', '', 'new note'],
         ])->assertStatus(201);
-        $entityId = $response->json('entities')[0];
-        $imported = AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->firstOrFail();
-        $importedActivity = Activity::where('subject_type', $imported->getMorphClass())->where('subject_id', $imported->id)->sole();
 
-        // The same value saved the regular way, so LogsActivity writes the entry
-        $this->actingAs($this->user);
-        $regular = new AttributeValue([
-            'entity_id' => Entity::getFromPath('Site A'),
-            'attribute_id' => 13,
-            'str_val' => 'root note',
-        ]);
-        $regular->user_id = $this->user->id;
-        $regular->save();
-        $regularActivity = Activity::where('subject_type', $regular->getMorphClass())->where('subject_id', $regular->id)->sole();
-
-        foreach(['log_name', 'description', 'event', 'subject_type', 'causer_type', 'causer_id'] as $column) {
-            $this->assertEquals($regularActivity->{$column}, $importedActivity->{$column}, $column);
-        }
-        $expected = $regularActivity->properties->toArray();
-        $actual = $importedActivity->properties->toArray();
-        $this->assertEquals(array_keys($expected['attributes']), array_keys($actual['attributes']));
-        $expected['attributes'] = array_merge($expected['attributes'], ['id' => $imported->id, 'entity_id' => $entityId]);
-        $this->assertEquals($expected, $actual);
+        $entry = Activity::where('id', '>', $activityBefore)->sole();
+        $this->assertEquals((new Entity)->getMorphClass(), $entry->subject_type);
+        $this->assertEquals($siteId, $entry->subject_id);
+        $this->assertEquals('updated', $entry->event);
+        $this->assertEquals('updated', $entry->description);
+        $this->assertEquals(['13' => 'new note'], $entry->properties['values']);
+        $this->assertArrayNotHasKey('old', $entry->properties->toArray());
     }
-
     public function testDataImportUpdatesExistingValues() {
         $this->postNestedImport([
             ['Import Root', '', 'first note'],
@@ -1296,9 +1286,11 @@ class ApiDataImporterTest extends TestCase {
         $this->assertEquals(1, AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->count());
         $this->assertEquals('second note', $value->fresh()->str_val);
 
-        $updated = Activity::where('subject_type', $value->getMorphClass())->where('subject_id', $value->id)->where('event', 'updated')->sole();
-        $this->assertEquals('first note', $updated->properties['old']['str_val']);
-        $this->assertEquals('second note', $updated->properties['attributes']['str_val']);
+        // One 'updated' entry on the entity with new and old values, none on the value
+        $this->assertEquals(0, Activity::where('subject_type', $value->getMorphClass())->where('subject_id', $value->id)->count());
+        $updated = Activity::where('subject_type', (new Entity)->getMorphClass())->where('subject_id', $entityId)->where('event', 'updated')->sole();
+        $this->assertEquals(['13' => 'second note'], $updated->properties['values']);
+        $this->assertEquals(['13' => 'first note'], $updated->properties['old']);
 
         $this->assertCount(1, $dispatched);
         $this->assertEquals($entityId, $dispatched[0]->entity->id);

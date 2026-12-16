@@ -15,12 +15,10 @@ use Illuminate\Support\Facades\DB;
 /**
  * Writes the attribute values of an import in chunks.
  *
- * - New values are inserted with one fillAndInsert() per chunk. Their
- *   activity log entries are built with the LogsActivity helpers of the
- *   AttributeValue model and inserted in bulk, so they match what a
- *   regular save() would log.
- * - Existing values are updated with a regular save(), so LogsActivity
- *   logs the old and new values as usual.
+ * - New values are inserted with one insert per chunk.
+ * - Existing values are updated with a regular save().
+ * - Instead of one activity entry per value, the values are logged once
+ *   per entity, see ImportActivityLog.
  * - Instead of one broadcast per value, one EntityDataUpdated event per
  *   entity is sent after the import transaction is committed.
  */
@@ -46,7 +44,10 @@ class AttributeValueWriter {
     /** @var array<int, array<int, AttributeValue>> entity_id => attribute_id => written value */
     private array $written = [];
 
-    public function __construct(User $user, array $attributes) {
+    /** @var array<string, true> "entity:attribute" inserted for entities created by this import */
+    private array $insertedForNew = [];
+
+    public function __construct(User $user, array $attributes, private ImportActivityLog $activityLog) {
         $this->user = $user;
         $this->attributes = $attributes;
     }
@@ -86,6 +87,13 @@ class AttributeValueWriter {
         $entityIds = array_values(array_unique(array_column($pending, 0)));
         $attributeIds = array_values(array_unique(array_column($pending, 1)));
 
+        // A row for the same new entity again: from now on its values must be looked up
+        foreach($pending as [$entityId, $attributeId]) {
+            if(isset($this->insertedForNew["$entityId:$attributeId"])) {
+                unset($this->newEntityIds[$entityId]);
+            }
+        }
+
         // Same lookup as firstOrNew() did per value, but once per chunk
         $existing = [];
         $entityIds = array_values(array_filter($entityIds, fn($id) => !isset($this->newEntityIds[$id])));
@@ -103,10 +111,15 @@ class AttributeValueWriter {
             foreach($pending as [$entityId, $attributeId, $field, $value]) {
                 $attributeValue = $existing[$entityId][$attributeId] ?? null;
                 if(isset($attributeValue)) {
+                    $old = $attributeValue->getAttribute($field);
                     $attributeValue->{$field} = $value;
                     if($attributeValue->isDirty()) {
                         $this->setRelations($attributeValue);
+                        // Logged once per entity by the import instead
+                        $attributeValue->disableLogging();
                         $attributeValue->save();
+                        $attributeValue->enableLogging();
+                        $this->activityLog->valueChanged($entityId, $attributeId, $value, $old);
                         $this->remember($attributeValue);
                     }
                     continue;
@@ -114,6 +127,7 @@ class AttributeValueWriter {
 
                 // A later row may set the same value again; the last one wins,
                 // like it did with firstOrNew() + save().
+                $this->activityLog->valueSet($entityId, $attributeId, $value);
                 $inserts["$entityId:$attributeId"] = [
                     'entity_id' => $entityId,
                     'attribute_id' => $attributeId,
@@ -141,26 +155,32 @@ class AttributeValueWriter {
             AttributeValue::query()->toBase()->insert($rows);
         }
 
-        // Load the inserted values once, which is what LogsActivity's fresh() does per value
+        // Values of entities that existed before are broadcast after commit,
+        // for that we need them as models. New entities are not broadcast.
+        $existingEntityIds = [];
+        foreach($inserts as $key => $row) {
+            if(isset($this->createdEntityIds[$row['entity_id']])) {
+                $this->insertedForNew[$key] = true;
+            } else {
+                $existingEntityIds[$row['entity_id']] = true;
+            }
+        }
+        if(count($existingEntityIds) === 0) {
+            return;
+        }
+
         $existingIds = [];
         foreach($existing as $byAttribute) {
             foreach($byAttribute as $value) {
                 $existingIds[] = $value->id;
             }
         }
-        $inserted = AttributeValue::withoutGlobalScopes()->whereIn('entity_id', array_unique(array_column($rows, 'entity_id')))
+        AttributeValue::withoutGlobalScopes()->whereIn('entity_id', array_keys($existingEntityIds))
             ->whereIn('attribute_id', array_unique(array_column($rows, 'attribute_id')))
             ->whereNotIn('id', $existingIds)
             ->get()
-            ->filter(fn(AttributeValue $value) => isset($inserts["{$value->entity_id}:{$value->attribute_id}"]));
-
-        BulkActivityLogger::logCreated($inserted);
-
-        foreach($inserted as $value) {
-            // From now on the entity has values, so later rows must look for them
-            unset($this->newEntityIds[$value->entity_id]);
-            $this->remember($value);
-        }
+            ->filter(fn(AttributeValue $value) => isset($inserts["{$value->entity_id}:{$value->attribute_id}"]))
+            ->each(fn(AttributeValue $value) => $this->remember($value));
     }
 
     /**

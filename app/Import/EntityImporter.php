@@ -259,8 +259,9 @@ class EntityImporter {
             }
         }
 
-        $writer = new AttributeValueWriter($user, $attributeModels);
-        $this->entityCreator = EntityCreator::supports((int) $entityTypeId) ? new EntityCreator($user) : null;
+        $activityLog = new ImportActivityLog();
+        $writer = new AttributeValueWriter($user, $attributeModels, $activityLog);
+        $this->entityCreator = EntityCreator::supports((int) $entityTypeId) ? new EntityCreator($user, $activityLog) : null;
 
         // When we have no header row, we need to rewind the file handle
         if(!$hasHeaderRow) {
@@ -355,6 +356,7 @@ class EntityImporter {
                     // Entities first, the values reference them
                     $this->entityCreator?->flush();
                     $writer->flush();
+                    $activityLog->flush();
                 }
             } catch(EntityImportException $e) {
                 throw $e;
@@ -383,6 +385,7 @@ class EntityImporter {
         try {
             $this->entityCreator?->flush();
             $writer->flush();
+            $activityLog->flush();
         } catch(Exception $e) {
             $this->abortImport([
                 'error' => $e->getMessage(),

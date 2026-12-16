@@ -21,7 +21,7 @@ use Illuminate\Support\Facades\DB;
  * sequence up front, so later rows can use a new entity as their parent
  * before it is written. The entities are then inserted with one
  * fillAndInsert() per chunk, their 'created' activity entries are written
- * like LogsActivity would, and one EntitiesImported event is broadcast
+ * through ImportActivityLog, and one EntitiesImported event is broadcast
  * after commit.
  *
  * Entity types with attributes that need handleOnCreate() (e.g. serial
@@ -50,7 +50,7 @@ class EntityCreator {
     /** @var array<string, int> parent id (or 'root') => last used rank */
     private array $lastRanks = [];
 
-    public function __construct(User $user) {
+    public function __construct(User $user, private ImportActivityLog $activityLog) {
         $this->user = $user;
     }
 
@@ -144,7 +144,9 @@ class EntityCreator {
 
         // Load them again, like LogsActivity's fresh() does, to log them
         $ids = array_column($pending, 'id');
-        BulkActivityLogger::logCreated(Entity::withoutGlobalScopes()->whereIn('id', $ids)->get());
+        // Loaded again like LogsActivity's fresh() does, for the 'created' entries
+        Entity::withoutGlobalScopes()->whereIn('id', $ids)->get()
+            ->each(fn(Entity $entity) => $this->activityLog->entityCreated($entity));
     }
 
     /**
