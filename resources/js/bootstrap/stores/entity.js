@@ -594,6 +594,16 @@ export const useEntityStore = defineStore('entity', {
             this.receivedEntityData[entityId] = {};
             this.receivedEntityData[entityId][attributeId] = {};
         },
+        externalAttributeValuesUpdated(entityId, attributeValues) {
+            const received = {};
+            for(const { attributeValue, value } of attributeValues) {
+                received[attributeValue.attribute_id] = {
+                    ...attributeValue,
+                    value,
+                };
+            }
+            this.receivedEntityData[entityId] = received;
+        },
         externalAttributeValueUpdated(entityId, attributeValue, value) {
             const attributeId = attributeValue.attribute_id;
             this.receivedEntityData[entityId] = {};

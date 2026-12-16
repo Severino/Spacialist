@@ -18,13 +18,27 @@ class EntityDataUpdated implements ShouldBroadcast
     /**
      * Create a new event instance.
      */
+    /**
+     * The changed attribute values, each with its serialized 'value',
+     * in the shape the AttributeValueCreated/Updated events use.
+     */
+    public array $attributeValues = [];
+
+    /**
+     * @param \App\AttributeValue[] $attributeValues
+     */
     public function __construct(
         public Entity $entity,
         public User $user,
+        array $attributeValues = [],
     )
     {
         $this->entity = $entity;
         $this->user = $user;
+        $this->attributeValues = array_map(fn($attributeValue) => [
+            'attributeValue' => $attributeValue->only(['id', 'entity_id', 'attribute_id', 'certainty', 'user_id', 'created_at', 'updated_at']),
+            'value' => $attributeValue->getValue(),
+        ], $attributeValues);
     }
 
     /**

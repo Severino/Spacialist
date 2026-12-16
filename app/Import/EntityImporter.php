@@ -43,6 +43,8 @@ class EntityImporter {
     private ImportResolution $resolver;
     /** @var array<string, ?int> Entity path => id, only valid during import() */
     private array $pathCache = [];
+    /** @var array<string, AttributeBase|false> datatype => attribute class */
+    private array $attributeClasses = [];
 
 
     public function __construct($metadata, $data) {
@@ -228,6 +230,8 @@ class EntityImporter {
             }
         }
 
+        $writer = new AttributeValueWriter($user, $attributeModels);
+
         // When we have no header row, we need to rewind the file handle
         if(!$hasHeaderRow) {
             rewind($handle);
@@ -310,8 +314,11 @@ class EntityImporter {
                     $this->rememberPath($entityPath, $entityId);
                 }
 
-                $this->setOrUpdateImportedAttributes($entityId, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $attributeModels, $user, $entityModel);
+                $this->addImportedAttributes($writer, $entityId, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $entityModel);
                 $changedEntities[] = $entityId;
+                if($writer->isFull()) {
+                    $writer->flush();
+                }
             } catch(EntityImportException $e) {
                 throw $e;
             } catch(AttributeImportException $e) {
@@ -334,6 +341,15 @@ class EntityImporter {
                 'error' => __('entity-importer.empty'),
             ]);
         }
+
+        try {
+            $writer->flush();
+        } catch(Exception $e) {
+            $this->abortImport([
+                'error' => $e->getMessage(),
+            ]);
+        }
+        $writer->broadcastAfterCommit();
 
         return $changedEntities;
     }
@@ -379,25 +395,26 @@ class EntityImporter {
         ], $entityTypeId, $user, $rootEntityId);
     }
 
-    private function setOrUpdateImportedAttributes($entity_id, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, $attributeModels, $user, ?Entity $entity = null) {
+    /**
+     * Converts the mapped columns of a row with the attribute classes and
+     * hands the values to the writer. Throws AttributeImportException for
+     * the first value that can't be converted, like before.
+     */
+    private function addImportedAttributes(AttributeValueWriter $writer, int $entityId, $row, $headerRow, $attributeIdToColumnIdxMapping, $attributeTypes, ?Entity $entity = null): void {
         foreach($attributeIdToColumnIdxMapping as $key => $colIdx) {
             $aid = intval($key);
             $type = $attributeTypes[$aid];
 
-            $attrVal = AttributeValue::firstOrNew([
-                'entity_id' => $entity_id,
-                'attribute_id' => $key,
-            ], [
-                'user_id' => $user->id,
-            ]);
-            // Hand over the models we already have, so the observers and the
-            // broadcast events don't load them again for every value.
-            $attrVal->setRelation('attribute', $attributeModels[$aid]);
-            if(isset($entity)) {
-                $attrVal->setRelation('entity', $entity);
+            // Same as AttributeValue::setValueFromRaw(), with the class resolved once per import
+            $this->attributeClasses[$type] ??= AttributeBase::getMatchingClass($type);
+            $attributeClass = $this->attributeClasses[$type];
+            $field = $attributeClass !== false ? $attributeClass::getField() : null;
+            if(!isset($field)) {
+                continue;
             }
+
             try {
-                $setValue = $attrVal->setValueFromRaw($row[$colIdx], $type);
+                $value = trim($row[$colIdx]) === '' ? null : $attributeClass::fromImport(trim($row[$colIdx]));
             } catch(InvalidDataException $e) {
                 throw new AttributeImportException(
                     $e->getMessage(),
@@ -410,10 +427,10 @@ class EntityImporter {
                 );
             }
 
-            if($setValue === null) {
+            if($value === null) {
                 continue;
             }
-            $attrVal->save();
+            $writer->add($entityId, $aid, $field, $value, $entity);
         }
     }
 

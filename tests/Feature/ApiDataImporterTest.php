@@ -6,6 +6,7 @@ use App\AttributeValue;
 use App\Entity;
 use App\Events\AttributeValueCreated;
 use App\Events\AttributeValueUpdated;
+use App\Events\EntityDataUpdated;
 use App\Events\EntityCreated;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
@@ -1133,7 +1134,7 @@ class ApiDataImporterTest extends TestCase {
         // level outside of the import's own transaction.
         $outsideLevel = DB::transactionLevel();
         $dispatchedAtLevel = [];
-        foreach([EntityCreated::class, AttributeValueCreated::class, AttributeValueUpdated::class] as $event) {
+        foreach([EntityCreated::class, EntityDataUpdated::class, AttributeValueCreated::class, AttributeValueUpdated::class] as $event) {
             Event::listen($event, function($e) use (&$dispatchedAtLevel) {
                 $dispatchedAtLevel[] = [get_class($e), DB::transactionLevel()];
             });
@@ -1146,14 +1147,16 @@ class ApiDataImporterTest extends TestCase {
 
         $classes = array_count_values(array_column($dispatchedAtLevel, 0));
         $this->assertEquals(2, $classes[EntityCreated::class] ?? 0);
-        $this->assertEquals(2, $classes[AttributeValueCreated::class] ?? 0);
+        // One event per entity with all of its imported values, instead of one per value
+        $this->assertEquals(2, $classes[EntityDataUpdated::class] ?? 0);
+        $this->assertArrayNotHasKey(AttributeValueCreated::class, $classes);
         foreach($dispatchedAtLevel as [$class, $level]) {
             $this->assertEquals($outsideLevel, $level, "$class was broadcast inside the import transaction.");
         }
     }
 
     public function testDataImportRollsBackEverythingOnFailure() {
-        Event::fake([EntityCreated::class, AttributeValueCreated::class, AttributeValueUpdated::class]);
+        Event::fake([EntityCreated::class, EntityDataUpdated::class, AttributeValueCreated::class, AttributeValueUpdated::class]);
 
         $levelBefore = DB::transactionLevel();
         $entitiesBefore = Entity::count();
@@ -1179,5 +1182,63 @@ class ApiDataImporterTest extends TestCase {
         Event::assertNotDispatched(EntityCreated::class);
         Event::assertNotDispatched(AttributeValueCreated::class);
         Event::assertNotDispatched(AttributeValueUpdated::class);
+        Event::assertNotDispatched(EntityDataUpdated::class);
+    }
+
+    public function testDataImportActivityMatchesRegularSave() {
+        $response = $this->postNestedImport([
+            ['Import Root', '', 'root note'],
+        ])->assertStatus(201);
+        $entityId = $response->json()[0];
+        $imported = AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->firstOrFail();
+        $importedActivity = Activity::where('subject_type', $imported->getMorphClass())->where('subject_id', $imported->id)->sole();
+
+        // The same value saved the regular way, so LogsActivity writes the entry
+        $this->actingAs($this->user);
+        $regular = new AttributeValue([
+            'entity_id' => Entity::getFromPath('Site A'),
+            'attribute_id' => 13,
+            'str_val' => 'root note',
+        ]);
+        $regular->user_id = $this->user->id;
+        $regular->save();
+        $regularActivity = Activity::where('subject_type', $regular->getMorphClass())->where('subject_id', $regular->id)->sole();
+
+        foreach(['log_name', 'description', 'event', 'subject_type', 'causer_type', 'causer_id'] as $column) {
+            $this->assertEquals($regularActivity->{$column}, $importedActivity->{$column}, $column);
+        }
+        $expected = $regularActivity->properties->toArray();
+        $actual = $importedActivity->properties->toArray();
+        $this->assertEquals(array_keys($expected['attributes']), array_keys($actual['attributes']));
+        $expected['attributes'] = array_merge($expected['attributes'], ['id' => $imported->id, 'entity_id' => $entityId]);
+        $this->assertEquals($expected, $actual);
+    }
+
+    public function testDataImportUpdatesExistingValues() {
+        $this->postNestedImport([
+            ['Import Root', '', 'first note'],
+        ])->assertStatus(201);
+        $entityId = Entity::getFromPath('Import Root');
+        $value = AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->sole();
+
+        $dispatched = [];
+        Event::listen(EntityDataUpdated::class, function(EntityDataUpdated $e) use (&$dispatched) {
+            $dispatched[] = $e;
+        });
+        $this->postNestedImport([
+            ['Import Root', '', 'second note'],
+        ])->assertStatus(201);
+
+        $this->assertEquals(1, AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->count());
+        $this->assertEquals('second note', $value->fresh()->str_val);
+
+        $updated = Activity::where('subject_type', $value->getMorphClass())->where('subject_id', $value->id)->where('event', 'updated')->sole();
+        $this->assertEquals('first note', $updated->properties['old']['str_val']);
+        $this->assertEquals('second note', $updated->properties['attributes']['str_val']);
+
+        $this->assertCount(1, $dispatched);
+        $this->assertEquals($entityId, $dispatched[0]->entity->id);
+        $this->assertEquals('second note', $dispatched[0]->attributeValues[0]['value']);
+        $this->assertEquals(13, $dispatched[0]->attributeValues[0]['attributeValue']['attribute_id']);
     }
 }
