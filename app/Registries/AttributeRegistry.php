@@ -9,9 +9,39 @@ use Illuminate\Support\Arr;
 
 class AttributeRegistry {
     private static array $types = [];
+    private static bool $loaded = false;
 
     private static function reset(): void {
         self::$types = [];
+        self::$loaded = false;
+    }
+
+    /**
+     * Forgets the registered types, so they are rebuilt on the next access.
+     * Must be called whenever the available attribute types change,
+     * e.g. when a plugin's attributes are installed or uninstalled.
+     */
+    public static function flush(): void {
+        self::reset();
+    }
+
+    /**
+     * Builds the registry once per process. Before, every lookup globbed
+     * the core attribute classes and queried the plugin attributes again.
+     */
+    private static function load(): void {
+        if(self::$loaded) {
+            return;
+        }
+
+        try {
+            self::registerCoreTypes();
+            self::registerPluginTypes();
+        } catch(\Throwable $e) {
+            self::reset();
+            throw $e;
+        }
+        self::$loaded = true;
     }
 
     private static function register(AttributeBase $type, ?string $pluginName = null): void {
@@ -63,9 +93,7 @@ class AttributeRegistry {
     }
 
     public static function getTypes(bool $serialized = false, array $filters = []): array {
-        self::reset();
-        self::registerCoreTypes();
-        self::registerPluginTypes();
+        self::load();
 
         if(count($filters) > 0) {
             $types = Arr::where(self::$types, function(array $typeDef, string $key) use ($filters) {
