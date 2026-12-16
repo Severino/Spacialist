@@ -2,6 +2,7 @@
 
 namespace Tests;
 
+use App\Registries\AttributeRegistry;
 use Illuminate\Foundation\Testing\WithFaker;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -34,6 +35,8 @@ abstract class TestCase extends BaseTestCase {
 
     protected function setUp(): void {
         parent::setUp();
+        // The registry is cached per process, so tests must not share it.
+        AttributeRegistry::flush();
         $this->user = null;
         $this->token = null;
         $this->setTestUser();

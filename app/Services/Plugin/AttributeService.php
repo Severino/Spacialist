@@ -5,6 +5,7 @@ use App\Exceptions\PluginLifecycleException;
 use App\Models\Plugin\Attribute as PluginAttribute;
 use App\Plugin;
 use App\Plugin\PluginManifest;
+use App\Registries\AttributeRegistry;
 use App\Support\BootstrapCache;
 
 /**
@@ -77,11 +78,13 @@ class AttributeService extends PluginService{
         }
         
         $this->cache();
+        AttributeRegistry::flush();
     }
     
     public function uninstall(Plugin $plugin, PluginManifest $manifest): void {
         PluginAttribute::where('plugin_id', $plugin->id)->delete();
         $this->cache();
+        AttributeRegistry::flush();
     }
     
     public function getMappedByPlugins(): array {
