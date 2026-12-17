@@ -108,7 +108,6 @@
             reactive,
             onMounted,
             computed,
-            watch,
         } from 'vue';
 
         import { useI18n } from 'vue-i18n';
@@ -176,12 +175,6 @@
                     }
                 });
                 
-                watch(userStore.userLoggedIn, (loggedIn) => {
-                    if(loggedIn) {
-                        router.push(redirectRoute.value);
-                    }
-                });
-
                 // RETURN
                 return {
                     t,
