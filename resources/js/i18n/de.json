@@ -1018,6 +1018,11 @@
             "title": "Daten-Importer",
             "entity_settings": "Entitätseinstellungen",
             "attribute_mapping": "Attribut-Zuordnung",
+                "mapping": {
+                    "missing": "Keine Zuordnung fehlt | 1 Zuordnung fehlt | {cnt} Zuordnungen fehlen",
+                    "guess": "Erraten",
+                    "guess_info": "Ordnet die übrigen Attribute den Spalten mit den ähnlichsten Namen zu"
+                },
             "import_settings": "Import-Einstellungen",
             "upload_csv_info": "Wähle eine CSV-Datei aus um Daten zum importieren.",
             "drop_csv_file": "CSV-Datei hier ablegen",
