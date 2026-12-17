@@ -283,7 +283,8 @@ export default {
                     case 'model':
                         return ['subject_type', 'subject_id', 'id'];
                     case 'time':
-                        return ['properties.attributes.updated_at', 'id'];
+                        // Not every entry logs updated_at (e.g. deleted entities, imports)
+                        return ['created_at', 'id'];
                     default:
                         return [state.sortOn, 'id'];
                 }

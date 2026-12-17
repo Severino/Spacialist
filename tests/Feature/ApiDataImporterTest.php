@@ -1137,6 +1137,26 @@ class ApiDataImporterTest extends TestCase {
         $this->assertNotNull($batchUuids->first());
         $this->assertEquals($this->user->id, $activities->first()->causer_id);
     }
+    public function testImportedValuesCanBeFoundInActivityLog() {
+        $this->postNestedImport([['Import Root', '', 'needle-in-the-import']])->assertStatus(201);
+        $this->postNestedImport([['Import Root', '', 'second-needle']])->assertStatus(201);
+
+        $created = $this->userRequest()->post('/api/v1/activity', ['text' => 'needle-in-the-import'])
+            ->assertStatus(200)
+            ->json('data');
+        // In the 'created' entry and as old value of the 'updated' entry
+        $this->assertEqualsCanonicalizing(['created', 'updated'], array_column($created, 'event'));
+
+        $updated = $this->userRequest()->post('/api/v1/activity', ['text' => 'second-needle'])->json('data');
+        $this->assertCount(1, $updated);
+        $this->assertEquals('updated', $updated[0]['event']);
+
+        // Search terms are bound, not part of the SQL
+        $this->userRequest()->post('/api/v1/activity', ['text' => "x' OR '1'='1"])
+            ->assertStatus(200)
+            ->assertJsonCount(0, 'data');
+    }
+
     public function testDataImportBroadcastsOnlyAfterCommit() {
         // RefreshDatabase runs each test inside a transaction, so this is the
         // level outside of the import's own transaction.
