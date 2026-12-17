@@ -10,22 +10,6 @@ use Illuminate\Broadcasting\BroadcastException;
 use Illuminate\Support\Facades\DB;
 
 class EntityAttributeObserver {
-    private static int $broadcastingPaused = 0;
-
-    /**
-     * Runs the callback without the per-value broadcasts. Used by bulk
-     * operations like the entity import, which broadcast one event per
-     * entity instead. Activity logging is not affected.
-     */
-    public static function withoutBroadcasting(callable $callback): mixed {
-        self::$broadcastingPaused++;
-        try {
-            return $callback();
-        } finally {
-            self::$broadcastingPaused--;
-        }
-    }
-
     /**
      * Handle the AttributeValue "saved" event.
      * dispatching update events require persisted new AttributeValue data
@@ -35,10 +19,6 @@ class EntityAttributeObserver {
      *
      */
     public function saved(AttributeValue $attributeValue) : void {
-        if(self::$broadcastingPaused > 0) {
-            return;
-        }
-
         $user = auth()->user();
         $wasRecentlyCreated = $attributeValue->wasRecentlyCreated;
 

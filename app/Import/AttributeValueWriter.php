@@ -6,17 +6,18 @@ use App\Attribute;
 use App\AttributeValue;
 use App\Entity;
 use App\Events\EntityDataUpdated;
-use App\Observers\EntityAttributeObserver;
 use App\User;
 use Illuminate\Broadcasting\BroadcastException;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Writes the attribute values of an import in chunks.
  *
  * - New values are inserted with one insert per chunk.
- * - Existing values are updated with a regular save().
+ * - Changed existing values are written with one upsert() on their ids per
+ *   chunk, set by the model first so casts apply as with save().
  * - Instead of one activity entry per value, the values are logged once
  *   per entity, see ImportActivityLog.
  * - Instead of one broadcast per value, one EntityDataUpdated event per
@@ -41,8 +42,17 @@ class AttributeValueWriter {
     /** @var array<int, Entity> Entity models we already have, by id */
     private array $entities = [];
 
-    /** @var array<int, array<int, AttributeValue>> entity_id => attribute_id => written value */
+    /**
+     * Written values for the EntityDataUpdated events, already in the shape
+     * the event sends (see EntityDataUpdated::describe()), so the models
+     * don't have to be kept for the whole import.
+     *
+     * @var array<int, array<int, array>> entity_id => attribute_id => value
+     */
     private array $written = [];
+
+    /** @var array<string, int>|null columns of attribute_values, as keys */
+    private ?array $columns = null;
 
     /** @var array<string, true> "entity:attribute" inserted for entities created by this import */
     private array $insertedForNew = [];
@@ -106,38 +116,41 @@ class AttributeValueWriter {
             });
 
         $inserts = [];
+        /** @var array<int, AttributeValue> changed existing values by id */
+        $updates = [];
+        $updatedFields = [];
         $now = Carbon::now();
-        EntityAttributeObserver::withoutBroadcasting(function() use ($pending, $existing, &$inserts, $now) {
-            foreach($pending as [$entityId, $attributeId, $field, $value]) {
-                $attributeValue = $existing[$entityId][$attributeId] ?? null;
-                if(isset($attributeValue)) {
-                    $old = $attributeValue->getAttribute($field);
-                    $attributeValue->{$field} = $value;
-                    if($attributeValue->isDirty()) {
-                        $this->setRelations($attributeValue);
-                        // Logged once per entity by the import instead
-                        $attributeValue->disableLogging();
-                        $attributeValue->save();
-                        $attributeValue->enableLogging();
-                        $this->activityLog->valueChanged($entityId, $attributeId, $value, $old);
-                        $this->remember($attributeValue);
-                    }
-                    continue;
+        foreach($pending as [$entityId, $attributeId, $field, $value]) {
+            $attributeValue = $existing[$entityId][$attributeId] ?? null;
+            if(isset($attributeValue)) {
+                $old = $attributeValue->getAttribute($field);
+                $attributeValue->{$field} = $value;
+                if($attributeValue->isDirty($field)) {
+                    // Like a manual edit: the importing user changed it
+                    $attributeValue->user_id = $this->user->id;
+                    $attributeValue->updated_at = $now;
+                    $updates[$attributeValue->id] = $attributeValue;
+                    $updatedFields[$field] = true;
+                    // Logged once per entity by the import instead
+                    $this->activityLog->valueChanged($entityId, $attributeId, $value, $old);
                 }
-
-                // A later row may set the same value again; the last one wins,
-                // like it did with firstOrNew() + save().
-                $this->activityLog->valueSet($entityId, $attributeId, $value);
-                $inserts["$entityId:$attributeId"] = [
-                    'entity_id' => $entityId,
-                    'attribute_id' => $attributeId,
-                    'user_id' => $this->user->id,
-                    $field => $value,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ];
+                continue;
             }
-        });
+
+            // A later row may set the same value again; the last one wins,
+            // like it did with firstOrNew() + save().
+            $this->activityLog->valueSet($entityId, $attributeId, $value);
+            $inserts["$entityId:$attributeId"] = [
+                'entity_id' => $entityId,
+                'attribute_id' => $attributeId,
+                'user_id' => $this->user->id,
+                $field => $value,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+
+        $this->writeUpdates($updates, array_keys($updatedFields));
 
         if(count($inserts) === 0) {
             return;
@@ -184,6 +197,33 @@ class AttributeValueWriter {
     }
 
     /**
+     * Writes changed existing values with one upsert() on their ids, which
+     * always hits the "update" side. The rows are the models' attributes,
+     * so cast columns are in their stored form, as save() would write them.
+     *
+     * @param array<int, AttributeValue> $updates
+     * @param string[] $fields value columns that changed
+     */
+    private function writeUpdates(array $updates, array $fields): void {
+        if(count($updates) === 0) {
+            return;
+        }
+
+        // Only table columns: the models also carry comments_count (withCount)
+        $this->columns ??= array_flip(Schema::getColumnListing((new AttributeValue)->getTable()));
+        $rows = array_map(
+            fn(AttributeValue $value) => array_intersect_key($value->getAttributes(), $this->columns),
+            array_values($updates)
+        );
+        AttributeValue::query()->toBase()->upsert($rows, ['id'], array_merge($fields, ['user_id', 'updated_at']));
+
+        foreach($updates as $value) {
+            $value->syncOriginal();
+            $this->remember($value);
+        }
+    }
+
+    /**
      * Keeps written values for the EntityDataUpdated events. Values of
      * entities created by this import are not kept, they are not broadcast.
      */
@@ -192,7 +232,7 @@ class AttributeValueWriter {
             return;
         }
         $this->setRelations($value);
-        $this->written[$value->entity_id][$value->attribute_id] = $value;
+        $this->written[$value->entity_id][$value->attribute_id] = EntityDataUpdated::describe($value);
     }
 
     private function setRelations(AttributeValue $value): void {
@@ -232,7 +272,7 @@ class AttributeValueWriter {
                 try {
                     broadcast(new EntityDataUpdated($entities[$entityId], $user, array_values($values)))->toOthers();
                 } catch(BroadcastException $e) {
-                    if(env('APP_DEBUG')) {
+                    if(config('app.debug')) {
                         info("BroadcastException while broadcasting imported data of entity $entityId");
                     }
                 }

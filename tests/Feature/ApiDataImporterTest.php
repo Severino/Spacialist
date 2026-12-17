@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\AttributeValue;
 use App\Entity;
+use App\Geodata;
+use App\User;
 use App\Events\AttributeValueCreated;
 use App\Events\AttributeValueUpdated;
 use App\Events\EntityDataUpdated;
@@ -1300,6 +1302,10 @@ class ApiDataImporterTest extends TestCase {
         ])->assertStatus(201);
         $entityId = Entity::getFromPath('Import Root');
         $value = AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->sole();
+        // Last changed by someone else, long ago
+        $otherUser = User::where('id', '!=', $value->user_id)->firstOrFail();
+        AttributeValue::whereKey($value->id)->toBase()->update(['user_id' => $otherUser->id, 'updated_at' => '2020-01-01 00:00:00']);
+        $importer = $value->user_id;
 
         $dispatched = [];
         $outsideLevel = DB::transactionLevel();
@@ -1313,7 +1319,12 @@ class ApiDataImporterTest extends TestCase {
         ])->assertStatus(201);
 
         $this->assertEquals(1, AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->count());
-        $this->assertEquals('second note', $value->fresh()->str_val);
+        $updatedValue = $value->fresh();
+        $this->assertEquals('second note', $updatedValue->str_val);
+        // Like a manual edit, the value now belongs to the importing user
+        $this->assertEquals($importer, $updatedValue->user_id);
+        $this->assertTrue($updatedValue->updated_at->isAfter('2020-01-01 00:00:00'));
+        $this->assertEquals($value->created_at, $updatedValue->created_at);
 
         // One 'updated' entry on the entity with new and old values, none on the value
         $this->assertEquals(0, Activity::where('subject_type', $value->getMorphClass())->where('subject_id', $value->id)->count());
@@ -1322,9 +1333,27 @@ class ApiDataImporterTest extends TestCase {
         $this->assertEquals(['13' => 'first note'], $updated->properties['old']);
 
         $this->assertCount(1, $dispatched);
-        $this->assertEquals($entityId, $dispatched[0]->entity->id);
+        $this->assertEquals($entityId, $dispatched[0]->entity['id']);
         $this->assertEquals('second note', $dispatched[0]->attributeValues[0]['value']);
         $this->assertEquals(13, $dispatched[0]->attributeValues[0]['attributeValue']['attribute_id']);
+        $this->assertEquals($importer, $dispatched[0]->attributeValues[0]['attributeValue']['user_id']);
+    }
+
+    public function testDataImportUpdatesExistingGeographyValue() {
+        $import = fn(string $wkt) => $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => $this->createCSVFile([['name', 'geo'], ['Geo Root', $wkt]]),
+            'data' => $this->getData(entityTypeId: 7, attributes: [16 => 'geo']),
+            'metadata' => $this->getMetaData(),
+        ]);
+        $import('POINT(1 2)')->assertStatus(201);
+        $entityId = Entity::getFromPath('Geo Root');
+        $value = AttributeValue::where('entity_id', $entityId)->where('attribute_id', 16)->sole();
+        $this->assertEquals('SRID=4326;POINT(1 2)', Geodata::toWKT($value->geography_val));
+
+        // The cast column goes through the model's cast before the upsert
+        $import('POINT(3 4)')->assertStatus(201);
+        $this->assertEquals(1, AttributeValue::where('entity_id', $entityId)->where('attribute_id', 16)->count());
+        $this->assertEquals('SRID=4326;POINT(3 4)', Geodata::toWKT($value->fresh()->geography_val));
     }
 
     public function testDataImportOfUnchangedValueLogsAndBroadcastsNothing() {

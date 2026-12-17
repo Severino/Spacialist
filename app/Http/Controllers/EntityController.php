@@ -457,9 +457,8 @@ class EntityController extends Controller {
             ], 422);
         }
 
-        $filepath = $file->getRealPath();
-        File::removeBomIfNecessary($filepath);
-
+        // No need to remove a byte order mark here (that copied the whole
+        // upload on every request): the CSV reader skips it.
         return null;
     }
 

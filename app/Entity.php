@@ -255,17 +255,17 @@ class Entity extends Model implements Searchable {
      * @return array<int|string, \Illuminate\Support\Collection> parent id (or 'root') => children
      */
     public static function getEntitiesByParents(array $ids, bool $withTopLevel = false, $skipMetadata = false): array {
-        $query = self::withCount(['child_entities as children_count'])
-            ->where(function($query) use ($ids, $withTopLevel) {
-                $query->whereIn('root_entity_id', $ids);
-                if($withTopLevel) {
-                    $query->orWhereNull('root_entity_id');
-                }
-            });
-        if($skipMetadata) {
-            $query->without('user');
+        $query = fn() => self::withCount(['child_entities as children_count'])
+            ->when($skipMetadata, fn($query) => $query->without('user'))
+            ->orderBy('rank');
+        // Chunks of parents: Postgres allows 65535 bindings per query
+        $entities = collect();
+        foreach(array_chunk($ids, 1000) as $chunk) {
+            $entities = $entities->concat($query()->whereIn('root_entity_id', $chunk)->get());
         }
-        $entities = $query->orderBy('rank')->get();
+        if($withTopLevel) {
+            $entities = $entities->concat($query()->whereNull('root_entity_id')->get());
+        }
         if($skipMetadata) {
             $entities->each(fn ($entity) => $entity->setAppends([]));
         }

@@ -83,7 +83,7 @@ Route::middleware('auth:sanctum')->prefix('v1/entity')->group(function () {
 
     Route::post('', 'EntityController@addEntity');
     Route::post('/{id}/duplicate', 'EntityController@duplicateEntity')->where('id', '[0-9]+');
-    Route::post('/import', 'EntityController@importData')->where('id', '[0-9]+')->where('aid', '[0-9]+');
+    Route::post('/import', 'EntityController@importData');
     Route::post('/import/validate', 'EntityController@validateImportData');
     Route::post('/byParents', 'EntityController@getEntitiesByParents');
     Route::post('/{id}/reference/{aid?}', 'ReferenceController@addReference')->where('id', '[0-9]+');

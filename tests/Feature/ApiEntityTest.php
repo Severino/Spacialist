@@ -289,6 +289,14 @@ class ApiEntityTest extends TestCase
             ->post('/api/v1/entity/byParents', ['parents' => [7]])
             ->assertStatus(200)
             ->assertExactJsonStructure(['7']);
+
+        // More parents than one query can bind (e.g. after a large import)
+        $parents = array_merge([2], range(100000, 170000));
+        $response = $this->userRequest()
+            ->post('/api/v1/entity/byParents', ['parents' => $parents])
+            ->assertStatus(200);
+        $this->assertCount(count($parents), $response->json());
+        $this->assertEquals([3, 4, 5], array_column($response->json('2'), 'id'));
     }
 
     // ==========================================
