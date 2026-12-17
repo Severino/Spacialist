@@ -4,6 +4,8 @@ namespace Tests\Unit\Attributes;
 use App\AttributeTypes\AttributeBase;
 use App\AttributeTypes\EntityAttribute;
 use App\AttributeValue;
+use App\Entity;
+use App\User;
 use App\Exceptions\InvalidDataException;
 use Tests\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -27,16 +29,41 @@ class EntityAttributeTest extends TestCase {
         EntityAttribute::fromImport($input);
     }
 
-    public function testFromImportAmbiguousName() {
-        $user = \App\User::find(1);
+    /**
+     * Creates 'Twin' below 'Site A' (id 1) and below 'Site B' (id 7), so the
+     * name alone matches two entities.
+     *
+     * @return array{int, int} The ids below 'Site A' and 'Site B'
+     */
+    private function createTwins(): array {
+        $user = User::find(1);
         $this->actingAs($user);
-        // 'Twin' below 'Site A' and below 'Site B'
-        $first = \App\Entity::create(['name' => 'Twin'], 3, $user, 1);
-        \App\Entity::create(['name' => 'Twin'], 3, $user, 7);
+        return [
+            Entity::create(['name' => 'Twin'], 3, $user, 1)['entity']->id,
+            Entity::create(['name' => 'Twin'], 3, $user, 7)['entity']->id,
+        ];
+    }
 
-        $this->assertEquals($first['entity']->id, EntityAttribute::fromImport('Site A\\\\Twin'));
+    public function testFromImportAcceptsPathOfNestedEntity() {
+        [$twinA, $twinB] = $this->createTwins();
+
+        $this->assertEquals($twinA, EntityAttribute::fromImport('Site A\\\\Twin'));
+        $this->assertEquals($twinB, EntityAttribute::fromImport(' Site B\\\\Twin '));
+        $this->assertEquals(3, EntityAttribute::fromImport('Site A\\\\Befund 1\\\\Inv. 1234'));
+    }
+
+    public function testFromImportRejectsAmbiguousName() {
+        $this->createTwins();
+
         $this->expectException(InvalidDataException::class);
+        $this->expectExceptionMessage('Entity is ambiguous, use the full path: Twin');
         EntityAttribute::fromImport('Twin');
+    }
+
+    public function testFromImportRejectsUnknownPath() {
+        $this->expectException(InvalidDataException::class);
+        // 'Inv. 1234' exists, but not below 'Site B'
+        EntityAttribute::fromImport('Site B\\\\Inv. 1234');
     }
 
     /**

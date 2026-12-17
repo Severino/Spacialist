@@ -60,7 +60,8 @@ class ApiDataImporterTest extends TestCase {
             foreach($tableData as $row) {
                 // Cells need to be escaped, as some cells may contain elements that collide with the delimiter
                 // e.g. lists are separated by semicolons
-                $escapeAllRows = array_map(fn ($cell) => "\"$cell\"", $row);
+                // Quotes inside a cell are doubled (RFC 4180)
+                $escapeAllRows = array_map(fn ($cell) => '"' . str_replace('"', '""', $cell) . '"', $row);
                 $content .= implode($delimiter, $escapeAllRows) . "\n";
             }
         }
@@ -564,23 +565,11 @@ class ApiDataImporterTest extends TestCase {
             'file' => $this->createDimensionsCSVFile(),
             'data' => $this->getDimensionsData(),
             'metadata' => $this->getMetaData(),
-        ]);
+        ])->assertStatus(201);
 
-        if($response->status() !== 201) {
-            $response->assertJson([
-                'error' => 'any'
-            ]);
-        }
-        $response->assertStatus(201);
-
-        $entityId = null;
-        try {
-            $entityId = Entity::getFromPath('Site A\\\\imported');
-        } catch(\Exception $e) {
-            $this->fail('Entity not found');
-        }
-
+        $entityId = Entity::getFromPath('Site A\\\\imported');
         $this->assertNotNull($entityId);
+        $this->assertEquals([$entityId], $response->json('entities'));
         $entity = Entity::find($entityId);
         $this->assertNotNull($entity);
 
@@ -1084,8 +1073,12 @@ class ApiDataImporterTest extends TestCase {
      *
      */
 
-    private function postNestedImport(array $rows) {
-        return $this->userRequest()->post('/api/v1/entity/import', [
+    /**
+     * Posts rows (without header) with the columns name, parent and Notizen
+     * (attribute 13) for entity type 3 to the import or the validation.
+     */
+    private function postNested(string $route, array $rows) {
+        return $this->userRequest()->post($route, [
             'file' => $this->createCSVFile(array_merge([['name', 'parent', 'Notizen']], $rows)),
             'data' => $this->getData(
                 parentColumn: 'parent',
@@ -1094,6 +1087,14 @@ class ApiDataImporterTest extends TestCase {
             ),
             'metadata' => $this->getMetaData(),
         ]);
+    }
+
+    private function postNestedImport(array $rows) {
+        return $this->postNested('/api/v1/entity/import', $rows);
+    }
+
+    private function postNestedValidation(array $rows) {
+        return $this->postNested('/api/v1/entity/import/validate', $rows);
     }
 
     public function testDataImportCanUseParentCreatedEarlierInSameFile() {
@@ -1281,7 +1282,10 @@ class ApiDataImporterTest extends TestCase {
         $value = AttributeValue::where('entity_id', $entityId)->where('attribute_id', 13)->sole();
 
         $dispatched = [];
-        Event::listen(EntityDataUpdated::class, function(EntityDataUpdated $e) use (&$dispatched) {
+        $outsideLevel = DB::transactionLevel();
+        Event::listen(EntityDataUpdated::class, function(EntityDataUpdated $e) use (&$dispatched, $outsideLevel) {
+            // Only after the import transaction is committed
+            $this->assertEquals($outsideLevel, DB::transactionLevel());
             $dispatched[] = $e;
         });
         $this->postNestedImport([
@@ -1301,6 +1305,21 @@ class ApiDataImporterTest extends TestCase {
         $this->assertEquals($entityId, $dispatched[0]->entity->id);
         $this->assertEquals('second note', $dispatched[0]->attributeValues[0]['value']);
         $this->assertEquals(13, $dispatched[0]->attributeValues[0]['attributeValue']['attribute_id']);
+    }
+
+    public function testDataImportOfUnchangedValueLogsAndBroadcastsNothing() {
+        $this->postNestedImport([['Import Root', '', 'same note']])->assertStatus(201);
+        $entityId = Entity::getFromPath('Import Root');
+        $activityBefore = Activity::max('id');
+
+        Event::fake([EntityDataUpdated::class, AttributeValueUpdated::class]);
+        $this->postNestedImport([['Import Root', '', 'same note']])
+            ->assertStatus(201)
+            ->assertJson(['entities' => [$entityId], 'created' => []]);
+
+        $this->assertEquals(0, Activity::where('id', '>', $activityBefore)->count());
+        Event::assertNotDispatched(EntityDataUpdated::class);
+        Event::assertNotDispatched(AttributeValueUpdated::class);
     }
 
     public function testDataImportBroadcastsProgress() {
@@ -1520,14 +1539,23 @@ class ApiDataImporterTest extends TestCase {
     }
 
     public function testDataImportFailsForUnknownParent() {
-        $this->postNestedImport([
+        $rows = [
+            ['Import Root', '', 'note'],
             ['Import Child', 'Does not exist', 'note'],
-        ])
+        ];
+        $this->postNestedValidation($rows)
+            ->assertStatus(200)
+            ->assertJson([
+                'errors' => ['[3] The parent entity does not exist: Does not exist'],
+                'summary' => ['create' => 1, 'update' => 0, 'conflict' => 1],
+            ]);
+        $this->postNestedImport($rows)
             ->assertStatus(400)
             ->assertJson([
                 'error' => 'The parent entity does not exist: Does not exist',
-                'data' => ['on_value' => 'Does not exist'],
+                'data' => ['count' => 2, 'entry' => 'Import Child', 'on' => 'parent', 'on_index' => 2, 'on_value' => 'Does not exist'],
             ]);
+        $this->assertNull(Entity::getFromPath('Import Root'));
     }
 
     public function testDataImportFailsForAmbiguousParent() {
@@ -1575,18 +1603,6 @@ class ApiDataImporterTest extends TestCase {
      *
      */
 
-    private function postNestedValidation(array $rows) {
-        return $this->userRequest()->post('/api/v1/entity/import/validate', [
-            'file' => $this->createCSVFile(array_merge([['name', 'parent', 'Notizen']], $rows)),
-            'data' => $this->getData(
-                parentColumn: 'parent',
-                entityTypeId: 3,
-                attributes: [13 => 'Notizen'],
-            ),
-            'metadata' => $this->getMetaData(),
-        ]);
-    }
-
     public function testValidationAcceptsParentCreatedEarlierInSameFile() {
         $this->postNestedValidation([
             ['Import Root', '', 'root note'],
@@ -1612,7 +1628,10 @@ class ApiDataImporterTest extends TestCase {
                 'errors' => ['[2] The parent entity does not exist: Import Root'],
                 'summary' => ['create' => 1, 'update' => 0, 'conflict' => 1],
             ]);
-        $this->postNestedImport($rows)->assertStatus(400);
+        $this->postNestedImport($rows)
+            ->assertStatus(400)
+            ->assertJson(['error' => 'The parent entity does not exist: Import Root']);
+        $this->assertNull(Entity::getFromPath('Import Root'));
     }
 
     public function testValidationCountsSameEntityTwiceInFileAsCreateAndUpdate() {
@@ -1688,11 +1707,51 @@ class ApiDataImporterTest extends TestCase {
     }
 
     public function testDataImportFailsWithMismatchingColumns() {
-        $this->postNestedImport([
+        $rows = [
             ['Import Root', '', 'note'],
             ['Import Child', 'Import Root'],
-        ])->assertStatus(400);
+        ];
+        $message = 'Column count of current row \'Import Child,Import Root\' (2 columns) does not match column count in header row \'name,parent,Notizen\' (3 columns).';
+        $this->postNestedValidation($rows)
+            ->assertStatus(200)
+            ->assertJson(['errors' => [$message]]);
+        $this->postNestedImport($rows)
+            ->assertStatus(400)
+            ->assertJson(['error' => $message, 'data' => ['count' => 2]]);
         $this->assertNull(Entity::getFromPath('Import Root'));
+    }
+
+    public function testDataImportWithByteOrderMarkAndWindowsLineEndings() {
+        // Excel's "CSV UTF-8": BOM before the header and \r\n line endings
+        $csv = "\xEF\xBB\xBFname,parent,Notizen\r\nImport Root,,note\r\nImport Child,Import Root,child note\r\n";
+
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => UploadedFile::fake()->createWithContent('excel.csv', $csv),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 3, attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(),
+        ])->assertStatus(201);
+
+        $childId = Entity::getFromPath('Import Root\\\\Import Child');
+        $this->assertNotNull($childId);
+        $this->assertEquals('child note', AttributeValue::where('entity_id', $childId)->where('attribute_id', 13)->sole()->str_val);
+    }
+
+    public function testDataImportConvertsEncoding() {
+        $csv = mb_convert_encoding("name,parent,Notizen\nFläche,,Größe\n", 'ISO-8859-1', 'UTF-8');
+
+        $this->userRequest()->post('/api/v1/entity/import', [
+            'file' => UploadedFile::fake()->createWithContent('latin1.csv', $csv),
+            'data' => $this->getData(parentColumn: 'parent', entityTypeId: 3, attributes: [13 => 'Notizen']),
+            'metadata' => json_encode(['delimiter' => ',', 'has_header_row' => true, 'encoding' => 'ISO-8859-1']),
+        ])->assertStatus(201);
+
+        $this->assertEquals('Größe', AttributeValue::where('entity_id', Entity::getFromPath('Fläche'))->where('attribute_id', 13)->sole()->str_val);
+    }
+
+    public function testDataImportKeepsQuotesInValues() {
+        $this->postNestedImport([['Import Root', '', 'a "quoted" word, and a comma']])->assertStatus(201);
+
+        $this->assertEquals('a "quoted" word, and a comma', AttributeValue::where('entity_id', Entity::getFromPath('Import Root'))->where('attribute_id', 13)->sole()->str_val);
     }
 
     public function testMultilineValuesInValidationAndImport() {

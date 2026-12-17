@@ -4,6 +4,8 @@ namespace Tests\Unit\Attributes;
 use App\AttributeTypes\AttributeBase;
 use App\AttributeTypes\EntityMultipleAttribute;
 use App\AttributeValue;
+use App\Entity;
+use App\User;
 use App\Exceptions\InvalidDataException;
 use Tests\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -25,6 +27,19 @@ class EntityMultipleAttributeTest extends TestCase {
     public function testFromImportFalsy($input) {
         $this->expectException(InvalidDataException::class);
         EntityMultipleAttribute::fromImport($input);
+    }
+
+    public function testFromImportAmbiguousName() {
+        $user = User::find(1);
+        $this->actingAs($user);
+        // 'Twin' below 'Site A' and below 'Site B'
+        $twinA = Entity::create(['name' => 'Twin'], 3, $user, 1)['entity']->id;
+        Entity::create(['name' => 'Twin'], 3, $user, 7);
+
+        $this->assertEquals(json_encode([3, $twinA]), EntityMultipleAttribute::fromImport('Inv. 1234; Site A\\\\Twin'));
+        $this->expectException(InvalidDataException::class);
+        $this->expectExceptionMessage('Entity is ambiguous, use the full path: Twin');
+        EntityMultipleAttribute::fromImport('Inv. 1234;Twin');
     }
 
     /**

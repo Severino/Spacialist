@@ -47,11 +47,13 @@ class CsvTest extends TestCase {
         $this->assertEquals('“curly” quotes', $result['rows'][1]['text']);
     }
 
-    public function testLineBreakInQuotedHeaderAndNoHeaderRow() {
+    public function testLineBreakInFirstRowWithoutHeaderRow() {
         $result = $this->parse("A;\"x\ny\";P\n", false, ';');
 
         $this->assertEquals(['#1', '#2', '#3'], $result['headers']);
         $this->assertEquals([['#1' => 'A', '#2' => "x\ny", '#3' => 'P']], $result['rows']);
+        // Without header row every record is data
+        $this->assertEquals(1, $result['dataRows']);
     }
 
     public function testEmptyLinesAreSkipped() {
@@ -71,5 +73,39 @@ class CsvTest extends TestCase {
     public function testColumnMismatch() {
         $this->expectException(CsvColumnMismatchException::class);
         $this->parse("name,text\nA,a,extra\n");
+    }
+
+    public function testByteOrderMarkIsSkipped() {
+        $result = $this->parse("\xEF\xBB\xBF\"name\",text\nA,a\n");
+
+        $this->assertEquals(['name', 'text'], $result['headers']);
+        $this->assertEquals([['name' => 'A', 'text' => 'a']], $result['rows']);
+    }
+
+    public function testWindowsLineEndingsAndNoTrailingNewline() {
+        $result = $this->parse("name,text\r\nA,a\r\nB,b");
+
+        $this->assertEquals(['name', 'text'], $result['headers']);
+        $this->assertEquals([
+            ['name' => 'A', 'text' => 'a'],
+            ['name' => 'B', 'text' => 'b'],
+        ], $result['rows']);
+    }
+
+    public function testQuotedDelimiterAndTabDelimiter() {
+        $result = $this->parse("name\ttext\nA\t\"a\tb, c\"\n", delimiter: "\t");
+
+        $this->assertEquals([['name' => 'A', 'text' => "a\tb, c"]], $result['rows']);
+    }
+
+    public function testValuesAreTrimmed() {
+        $result = $this->parse(" name , text \n  A  ,\"  a  \"\n");
+
+        $this->assertEquals([['name' => 'A', 'text' => 'a']], $result['rows']);
+    }
+
+    public function testEmptyFile() {
+        $this->expectException(\Exception::class);
+        $this->parse('');
     }
 }

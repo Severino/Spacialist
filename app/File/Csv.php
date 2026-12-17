@@ -85,6 +85,7 @@ class Csv extends Parser {
      * @return array|false The values of the record, false at the end of the file
      */
     private function readRecord($fileHandle): array|false {
+        $this->skipByteOrderMark($fileHandle);
         while(($cols = fgetcsv($fileHandle, 0, $this->delimiter, '"', '')) !== false) {
             // Skip empty lines
             if(count($cols) === 1 && ($cols[0] === null || trim($cols[0]) === '')) {
@@ -93,6 +94,21 @@ class Csv extends Parser {
             return array_map(fn ($value) => $this->normalizeValue($value ?? ''), $cols);
         }
         return false;
+    }
+
+    /**
+     * Skips the UTF-8 byte order mark at the start of the file (Excel writes
+     * one for "CSV UTF-8"), so it doesn't end up in the first column name.
+     * Browsers drop it when they read the file, so the column names the
+     * client sends don't have it either.
+     */
+    private function skipByteOrderMark($fileHandle): void {
+        if(ftell($fileHandle) !== 0) {
+            return;
+        }
+        if(fread($fileHandle, 3) !== "\xEF\xBB\xBF") {
+            rewind($fileHandle);
+        }
     }
 
     /**
