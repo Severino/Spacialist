@@ -7,6 +7,8 @@ use App\EntityType;
 use App\EntityTypeRelation;
 use App\Exceptions\AmbiguousValueException;
 use App\ThConcept;
+use Illuminate\Cache\ArrayStore;
+use Illuminate\Cache\Repository;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -17,27 +19,33 @@ use Illuminate\Support\Facades\DB;
  * result for every row. Entities that an earlier row of the file creates
  * are remembered, so later rows can use them as parent or update them.
  *
- * Lookups are cached for one validation or import run: the children of a
- * parent are loaded with one query instead of one recursive query per row.
+ * Lookups are cached for one validation or import run, in a Laravel cache
+ * repository of its own (array store), so nothing is shared between runs or
+ * requests: the children of a parent are loaded with one query instead of
+ * one recursive query per row.
  */
 class ImportRowResolver {
 
     const PARENT_DELIMITER = "\\\\";
 
-    /** @var array<string, ?int> entity path => id */
-    private array $pathCache = [];
-    /** @var array<string, true> paths that match more than one entity */
-    private array $ambiguousPaths = [];
-    /** @var array<int|string, true> parents whose children are in the path cache */
-    private array $loadedChildPaths = [];
-    /** @var array<int, int> entity id => entity type id */
-    private array $entityTypeIds = [];
-    /** @var array<int|string, bool> parent type id (or 'root') => allowed */
-    private array $allowedAsChild = [];
+    /** Cached for a path that matches more than one entity */
+    private const AMBIGUOUS = 'ambiguous';
+    /** Cached for a path that matches no entity (null means "not cached") */
+    private const MISSING = false;
+
+    /**
+     * Keys:
+     * - path:{path}      entity id, MISSING or AMBIGUOUS
+     * - children:{id}    true once the children of the parent are cached
+     * - type:{id}        entity type id of an entity
+     * - allowed:{typeId} whether the imported type is allowed below it
+     */
+    private Repository $cache;
     /** Ids for entities the validation would create, counting down from -1 */
     private int $plannedId = 0;
 
     public function __construct(private int $entityTypeId) {
+        $this->cache = new Repository(new ArrayStore());
     }
 
     /**
@@ -76,10 +84,10 @@ class ImportRowResolver {
      * Remembers an entity created by the import, so later rows find it.
      */
     public function remember(ImportRowTarget $target, int $entityId): void {
-        $this->pathCache[$target->path] = $entityId;
-        $this->entityTypeIds[$entityId] = $this->entityTypeId;
+        $this->cache->forever("path:{$target->path}", $entityId);
+        $this->cache->forever("type:$entityId", $this->entityTypeId);
         // A new entity has no children in the database
-        $this->loadedChildPaths[$entityId] = true;
+        $this->cache->forever("children:$entityId", true);
     }
 
     /**
@@ -110,11 +118,9 @@ class ImportRowResolver {
         if(!isset($path)) {
             return null;
         }
-        if(isset($this->ambiguousPaths[$path])) {
-            throw new AmbiguousValueException("Path '$path' is ambiguous");
-        }
-        if(array_key_exists($path, $this->pathCache)) {
-            return $this->pathCache[$path];
+        $cached = $this->cachedPath($path);
+        if($cached !== null) {
+            return $cached ?: null;
         }
 
         // Load all children of the parent at once instead of one recursive
@@ -124,18 +130,34 @@ class ImportRowResolver {
         try {
             $parentId = isset($parentPath) ? $this->findId($parentPath) : null;
         } catch(AmbiguousValueException $e) {
-            return $this->pathCache[$path] = Entity::getFromPath($path);
+            return $this->rememberPath($path, Entity::getFromPath($path));
         }
         if(isset($parentPath) && $parentId === null) {
             // Without the parent, the entity can't exist either
-            return $this->pathCache[$path] = null;
+            return $this->rememberPath($path, null);
         }
 
         $this->loadChildPaths($parentPath, $parentId);
-        if(isset($this->ambiguousPaths[$path])) {
+        $cached = $this->cachedPath($path);
+        return $cached === null ? $this->rememberPath($path, null) : ($cached ?: null);
+    }
+
+    /**
+     * @return int|false|null The id, false if there is no such entity,
+     *                        null if the path isn't cached
+     * @throws AmbiguousValueException
+     */
+    private function cachedPath(string $path): int|false|null {
+        $cached = $this->cache->get("path:$path");
+        if($cached === self::AMBIGUOUS) {
             throw new AmbiguousValueException("Path '$path' is ambiguous");
         }
-        return $this->pathCache[$path] ??= null;
+        return $cached;
+    }
+
+    private function rememberPath(string $path, ?int $id): ?int {
+        $this->cache->forever("path:$path", $id ?? self::MISSING);
+        return $id;
     }
 
     /**
@@ -143,11 +165,11 @@ class ImportRowResolver {
      * entities).
      */
     private function loadChildPaths(?string $parentPath, ?int $parentId): void {
-        $key = $parentId ?? 'root';
-        if(isset($this->loadedChildPaths[$key])) {
+        $key = 'children:' . ($parentId ?? 'root');
+        if($this->cache->has($key)) {
             return;
         }
-        $this->loadedChildPaths[$key] = true;
+        $this->cache->forever($key, true);
 
         $query = DB::table('entities')->select('id', 'name');
         $children = isset($parentId)
@@ -161,19 +183,23 @@ class ImportRowResolver {
         }
         foreach($idsByPath as $childPath => $ids) {
             if(count($ids) > 1) {
-                $this->ambiguousPaths[$childPath] = true;
-            } else if(!array_key_exists($childPath, $this->pathCache)) {
-                $this->pathCache[$childPath] = $ids[0];
+                $this->cache->forever("path:$childPath", self::AMBIGUOUS);
+            } else {
+                // Entities remembered by this run already are kept
+                $this->cache->add("path:$childPath", $ids[0]);
             }
         }
     }
 
     private function assertAllowedAsChild(?int $parentId): void {
         $parentTypeId = isset($parentId)
-            ? $this->entityTypeIds[$parentId] ??= DB::table('entities')->where('id', $parentId)->value('entity_type_id')
+            ? $this->cache->rememberForever("type:$parentId", fn () => DB::table('entities')->where('id', $parentId)->value('entity_type_id'))
             : null;
 
-        $allowed = $this->allowedAsChild[$parentTypeId ?? 'root'] ??= EntityTypeRelation::isAllowed($parentTypeId, $this->entityTypeId);
+        $allowed = $this->cache->rememberForever(
+            'allowed:' . ($parentTypeId ?? 'root'),
+            fn () => EntityTypeRelation::isAllowed($parentTypeId, $this->entityTypeId)
+        );
         if($allowed) {
             return;
         }
