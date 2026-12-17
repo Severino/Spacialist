@@ -16,6 +16,7 @@ return [
     'entity-type-relation-not-allowed' => 'Die Beziehung zwischen Entitäts-Typen ist nicht zulässig: :parent -> :child',
     'path-ambiguous' => 'Der Pfad passt auf mehrere Entitäten: :path',
     'entity-already-exists' => 'Die Entität existiert bereits: :entity',
+    'name-contains-delimiter' => 'Der Name darf den Pfad-Trenner :delimiter nicht enthalten: :name',
     'name-column-empty' => 'Name fehlt',
     'no-headers-found' => 'Keine Spalten gefunden'
 ];

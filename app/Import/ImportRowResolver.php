@@ -56,9 +56,16 @@ class ImportRowResolver {
         if($name === '') {
             throw new ImportRowException(__('entity-importer.name-column-empty'), ImportRowException::NAME);
         }
+        // The entity could never be found by its path, so every import of
+        // the row would create it again
+        if(str_contains($name, self::PARENT_DELIMITER)) {
+            throw new ImportRowException(
+                __('entity-importer.name-contains-delimiter', ['name' => $name, 'delimiter' => self::PARENT_DELIMITER]),
+                ImportRowException::NAME
+            );
+        }
 
-        $parentPath = trim($parentPath ?? '');
-        $parentPath = $parentPath === '' ? null : $parentPath;
+        $parentPath = self::normalizePath($parentPath);
 
         $parentId = null;
         if(isset($parentPath)) {
@@ -100,6 +107,18 @@ class ImportRowResolver {
         return $id;
     }
 
+    /**
+     * Trims the path and each of its parts ('Site A \\\\ Befund 1' is
+     * 'Site A\\\\Befund 1'). Empty paths are null.
+     */
+    public static function normalizePath(?string $path): ?string {
+        $path = trim($path ?? '');
+        if($path === '') {
+            return null;
+        }
+        return implode(self::PARENT_DELIMITER, array_map('trim', explode(self::PARENT_DELIMITER, $path)));
+    }
+
     private function findIdOrFail(string $path, string $column): ?int {
         try {
             return $this->findId($path);
@@ -130,7 +149,13 @@ class ImportRowResolver {
         try {
             $parentId = isset($parentPath) ? $this->findId($parentPath) : null;
         } catch(AmbiguousValueException $e) {
-            return $this->rememberPath($path, Entity::getFromPath($path));
+            // An ancestor is ambiguous, the full path may still be unique
+            try {
+                return $this->rememberPath($path, Entity::getFromPath($path));
+            } catch(AmbiguousValueException $e) {
+                $this->cache->forever("path:$path", self::AMBIGUOUS);
+                throw $e;
+            }
         }
         if(isset($parentPath) && $parentId === null) {
             // Without the parent, the entity can't exist either
@@ -192,9 +217,18 @@ class ImportRowResolver {
     }
 
     private function assertAllowedAsChild(?int $parentId): void {
-        $parentTypeId = isset($parentId)
-            ? $this->cache->rememberForever("type:$parentId", fn () => DB::table('entities')->where('id', $parentId)->value('entity_type_id'))
-            : null;
+        $parentTypeId = null;
+        if(isset($parentId)) {
+            $parentTypeId = $this->cache->rememberForever("type:$parentId", fn () => DB::table('entities')->where('id', $parentId)->value('entity_type_id'));
+            if($parentTypeId === null) {
+                // Deleted since it was looked up, don't check it as top level
+                throw new ImportRowException(
+                    __('entity-importer.parent-entity-does-not-exist', ['entity' => $parentId]),
+                    ImportRowException::PARENT
+                );
+            }
+            $parentTypeId = (int) $parentTypeId;
+        }
 
         $allowed = $this->cache->rememberForever(
             'allowed:' . ($parentTypeId ?? 'root'),
