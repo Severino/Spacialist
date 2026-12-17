@@ -1774,6 +1774,57 @@ class ApiDataImporterTest extends TestCase {
         $this->assertEquals('a "quoted" word, and a comma', AttributeValue::where('entity_id', Entity::getFromPath('Import Root'))->where('attribute_id', 13)->sole()->str_val);
     }
 
+    public function testDuplicateColumnNamesAreRejected() {
+        $rows = [['name', 'Notizen', 'Notizen'], ['Import Root', 'first', 'second']];
+        $request = fn () => [
+            'file' => $this->createCSVFile($rows),
+            'data' => $this->getData(attributes: [13 => 'Notizen']),
+            'metadata' => $this->getMetaData(),
+        ];
+
+        $this->userRequest()->post('/api/v1/entity/import/validate', $request())
+            ->assertStatus(200)
+            ->assertJson(['errors' => ['Column names must be unique, found more than once: Notizen']]);
+        $this->userRequest()->post('/api/v1/entity/import', $request())
+            ->assertStatus(400)
+            ->assertJson(['error' => 'Column names must be unique, found more than once: Notizen']);
+        $this->assertNull(Entity::getFromPath('Import Root'));
+    }
+
+    public static function invalidRequestData() {
+        return [
+            'entity type missing' => [['name_column' => 'name', 'attributes' => []], 'Required column is missing: entity_type_id'],
+            'entity type not a number' => [['name_column' => 'name', 'entity_type_id' => 'abc', 'attributes' => []], 'Required column is missing: entity_type_id'],
+            'name column not a string' => [['name_column' => ['name'], 'entity_type_id' => 3, 'attributes' => []], 'Required column is missing: name_column'],
+            'attributes not a list' => [['name_column' => 'name', 'entity_type_id' => 3, 'attributes' => 'Notizen'], 'Invalid data: [attributes] => "Notizen"'],
+            'attribute column not a string' => [['name_column' => 'name', 'entity_type_id' => 3, 'attributes' => [13 => ['x']]], 'Invalid data: [attributes] => {"13":["x"]}'],
+        ];
+    }
+
+    #[DataProvider('invalidRequestData')]
+    public function testInvalidRequestDataIsAnErrorNotACrash(array $data, string $message) {
+        $request = fn () => [
+            'file' => $this->createCSVFile([['name'], ['Import Root']]),
+            'data' => json_encode($data),
+            'metadata' => $this->getMetaData(),
+        ];
+
+        $this->userRequest()->post('/api/v1/entity/import/validate', $request())
+            ->assertStatus(200)
+            ->assertJson(['errors' => [$message]]);
+        $this->userRequest()->post('/api/v1/entity/import', $request())
+            ->assertStatus(400)
+            ->assertJson(['error' => $message]);
+    }
+
+    public function testSmallImportDoesNotReserveManyIds() {
+        $before = DB::selectOne("SELECT last_value FROM entities_id_seq")->last_value;
+        $this->postNestedImport([['Import Root', '', 'note']])->assertStatus(201);
+        $after = DB::selectOne("SELECT last_value FROM entities_id_seq")->last_value;
+
+        $this->assertLessThanOrEqual(10, $after - $before);
+    }
+
     public function testMultilineValuesInValidationAndImport() {
         // Quoted value with a vertical tab (FileMaker line break), “curly” and
         // doubled quotes and a real line break

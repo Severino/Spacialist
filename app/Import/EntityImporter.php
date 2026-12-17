@@ -2,6 +2,10 @@
 
 namespace App\Import;
 
+use App\Attribute;
+use App\AttributeTypes\AttributeBase;
+use App\Entity;
+use App\EntityType;
 use App\Exceptions\AttributeImportException;
 use App\Exceptions\CsvColumnMismatchException;
 use App\Exceptions\ImportException;
@@ -9,35 +13,22 @@ use App\Exceptions\InvalidDataException;
 use App\Exceptions\Structs\AttributeImportExceptionStruct;
 use App\Exceptions\Structs\ImportExceptionStruct;
 use App\File\Csv;
-use App\Entity;
-use App\EntityType;
-use App\EntityTypeRelation;
-use App\Exceptions\AmbiguousValueException;
-use App\Import\ImportResolution;
-use App\Attribute;
-use App\AttributeValue;
-use App\AttributeTypes\AttributeBase;
-use App\ThConcept;
 use Exception;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\DB;
 use Spatie\Activitylog\Facades\LogBatch;
 use Throwable;
 
-enum Action {
-    case CREATE;
-    case UPDATE;
-    case DELETE;
-};
-
 class EntityImporter {
 
-    const PARENT_DELIMITER = "\\\\";
+    const PARENT_DELIMITER = ImportRowResolver::PARENT_DELIMITER;
 
-    private $metadata;
-    private array $attributesMap;
+    private array $metadata;
+    /** @var mixed attribute id => column name, checked by validateRequestData() */
+    private mixed $attributesMap;
+    /** @var array<int, Attribute> mapped attributes by id */
     private array $attributeIdToAttributeValue = [];
-    private int $entityTypeId;
+    /** @var mixed checked by validateRequestData() */
+    private mixed $entityTypeId;
     private string $nameColumn;
     private ?string $parentColumn = null;
     private ImportResolution $resolver;
@@ -55,43 +46,48 @@ class EntityImporter {
     private ?EntityCreator $entityCreator = null;
 
 
+    /**
+     * @param mixed $metadata decoded 'metadata' of the request: delimiter, has_header_row, encoding
+     * @param mixed $data decoded 'data' of the request: name_column, parent_column, entity_type_id, attributes
+     */
     public function __construct($metadata, $data) {
         $this->resolver = new ImportResolution();
-        $this->metadata = $metadata;
+        // Wrong or missing request data is reported by openCsv(), not as a 500
+        $this->metadata = is_array($metadata) ? $metadata : [];
+        $data = is_array($data) ? $data : [];
 
-        $this->nameColumn = $data['name_column'] ?? '';
-        $this->entityTypeId = $data['entity_type_id'];
-        $this->attributesMap = $data['attributes'];
+        $this->nameColumn = is_string($data['name_column'] ?? null) ? trim($data['name_column']) : '';
+        $this->entityTypeId = $data['entity_type_id'] ?? null;
+        $this->attributesMap = $data['attributes'] ?? [];
 
-        // The parent column is optional, therefore we only set it
-        // to another value than null, if there is valid data set.
-        if(array_key_exists('parent_column', $data)) {
-            $parentColumn = trim($data['parent_column']);
-            if(!empty($parentColumn)) {
-                $this->parentColumn = trim($data['parent_column']);
-            }
-        }
+        // The parent column is optional
+        $parentColumn = is_string($data['parent_column'] ?? null) ? trim($data['parent_column']) : '';
+        $this->parentColumn = $parentColumn === '' ? null : $parentColumn;
     }
 
-    private function validateStringData(string $varName, string $dataName) {
-        if(gettype($this->{$varName}) == "string") {
-            $this->{$varName} = trim($this->{$varName});
+    private function validateRequestData(): void {
+        if($this->nameColumn === '') {
+            $this->resolver->conflict(__("entity-importer.missing-data", ["column" => 'name_column']));
         }
 
-        if(empty($this->{$varName})) {
-            $this->resolver->conflict(__("entity-importer.missing-data", ["column" => $dataName]));
+        if(!is_int($this->entityTypeId) && !(is_string($this->entityTypeId) && ctype_digit($this->entityTypeId))) {
+            $this->resolver->conflict(__("entity-importer.missing-data", ["column" => 'entity_type_id']));
+        } else {
+            $this->entityTypeId = (int) $this->entityTypeId;
         }
-    }
 
-    private function validateAttributeData() {
-        if(!is_array($this->attributesMap)) {
+        if(!is_array($this->attributesMap) || count(array_filter($this->attributesMap, fn ($column) => !is_string($column) && $column !== null)) > 0) {
             $this->resolver->conflict(__("entity-importer.invalid-data", ["column" => "attributes", "value" => json_encode($this->attributesMap)]));
+            $this->attributesMap = [];
             return;
         }
+        $this->attributesMap = array_map(fn ($column) => trim($column ?? ''), $this->attributesMap);
 
-        $this->attributesMap = array_map(function ($value) {
-            return trim($value);
-        }, $this->attributesMap);
+        foreach(['delimiter', 'has_header_row'] as $key) {
+            if(!array_key_exists($key, $this->metadata)) {
+                $this->resolver->conflict(__("entity-importer.missing-data", ["column" => $key]));
+            }
+        }
     }
 
     public function validateImportData($filepath) {
@@ -131,14 +127,13 @@ class EntityImporter {
      */
     private function openCsv($handle): ?Csv {
         $this->resolver->clear();
-        $this->validateStringData('nameColumn', 'name_column');
-        $this->validateStringData('entityTypeId', 'entity_type_id');
-        $this->validateAttributeData();
+        $this->attributeIdToAttributeValue = [];
+        $this->validateRequestData();
         if($this->resolver->hasErrors()) {
             return null;
         }
 
-        $csvTable = new Csv($this->metadata['has_header_row'], $this->metadata['delimiter'], $this->metadata['encoding'] ?? 'UTF-8');
+        $csvTable = new Csv((bool) $this->metadata['has_header_row'], (string) $this->metadata['delimiter'], $this->metadata['encoding'] ?? 'UTF-8');
         try {
             $this->headers = $csvTable->parseHeaders($handle);
         } catch(Exception $e) {
@@ -146,10 +141,11 @@ class EntityImporter {
             return null;
         }
 
+        $this->verifyUniqueHeaders($this->headers);
         $this->verifyNameColumn($this->headers);
         $this->verifyParentColumn($this->headers);
         if($this->verifyEntityType($this->entityTypeId)) {
-            $this->rows = new ImportRowResolver((int) $this->entityTypeId);
+            $this->rows = new ImportRowResolver($this->entityTypeId);
         }
         $this->verifyAttributeMapping($this->headers);
 
@@ -199,7 +195,13 @@ class EntityImporter {
      *         other exception.
      */
     public function import(string $filepath, $user, ?ImportProgress $progress = null): array {
-        $handle = fopen($filepath, 'r');
+        $handle = @fopen($filepath, 'r');
+        if(!$handle) {
+            $progress?->phase('failed');
+            $this->abortImport([
+                'error' => __("entity-importer.file-not-found", ["file" => basename($filepath)]),
+            ]);
+        }
         $this->progress = $progress;
         $this->createdPerParent = [];
 
@@ -233,7 +235,7 @@ class EntityImporter {
 
         $activityLog = new ImportActivityLog();
         $writer = new AttributeValueWriter($user, $this->attributeIdToAttributeValue, $activityLog);
-        $this->entityCreator = EntityCreator::supports((int) $this->entityTypeId) ? new EntityCreator($user, $activityLog) : null;
+        $this->entityCreator = EntityCreator::supports($this->entityTypeId) ? new EntityCreator($user, $activityLog) : null;
 
         $changedEntities = [];
         try {
@@ -263,16 +265,11 @@ class EntityImporter {
         }
 
         $this->progress?->phase('saving');
-        try {
-            $this->entityCreator?->flush();
-            $writer->flush();
-            $activityLog->flush();
-        } catch(Exception $e) {
-            $this->abortImport([
-                'error' => $e->getMessage(),
-            ]);
-        }
-        $this->entityCreator?->broadcastAfterCommit((int) $this->entityTypeId);
+        // A failure here is a database error, rolled back and reported by import()
+        $this->entityCreator?->flush();
+        $writer->flush();
+        $activityLog->flush();
+        $this->entityCreator?->broadcastAfterCommit($this->entityTypeId);
         $writer->broadcastAfterCommit();
 
         return $changedEntities;
@@ -371,7 +368,7 @@ class EntityImporter {
 
     private function createImportedEntity(ImportRowTarget $target, $user) {
         if(isset($this->entityCreator)) {
-            return $this->entityCreator->create($target->name, (int) $this->entityTypeId, $target->parentId);
+            return $this->entityCreator->create($target->name, $this->entityTypeId, $target->parentId);
         }
 
         return Entity::create([
@@ -448,6 +445,19 @@ class EntityImporter {
         ]);
     }
 
+    /**
+     * Columns are addressed by name, so with two columns of the same name
+     * the values of the first would be silently replaced by the second.
+     */
+    private function verifyUniqueHeaders(array $headers): bool {
+        $duplicates = array_keys(array_filter(array_count_values($headers), fn ($count) => $count > 1));
+        if(count($duplicates) > 0) {
+            $this->resolver->conflict(__("entity-importer.duplicate-columns", ["columns" => implode(", ", $duplicates)]));
+            return false;
+        }
+        return true;
+    }
+
     private function verifyNameColumn($headers): bool {
         if(empty($this->nameColumn) || !in_array($this->nameColumn, $headers)) {
             $this->resolver->conflict(__("entity-importer.name-column-does-not-exist", ["column" => $this->nameColumn]));
@@ -472,22 +482,20 @@ class EntityImporter {
         return true;
     }
 
-    private function verifyAttributeMapping($headers): bool {
+    private function verifyAttributeMapping(array $headers): bool {
         $nameErrors = [];
         $indexErrors = [];
-        foreach($this->attributesMap as $attributeId => $column) {
-            $column = trim($column);
-            if($column == "") {
-                continue;
-            }
+        $mapped = array_filter($this->attributesMap, fn ($column) => $column !== '');
+        $attributes = Attribute::whereIn('id', array_keys($mapped))->get()->keyBy('id');
 
+        foreach($mapped as $attributeId => $column) {
             if(!in_array($column, $headers)) {
-                array_push($nameErrors, $column);
+                $nameErrors[] = $column;
             }
 
-            $attr = Attribute::find($attributeId);
+            $attr = $attributes[$attributeId] ?? null;
             if(!$attr) {
-                array_push($indexErrors, $attributeId);
+                $indexErrors[] = $attributeId;
             } else {
                 $this->attributeIdToAttributeValue[$attributeId] = $attr;
             }
@@ -498,6 +506,7 @@ class EntityImporter {
             $this->resolver->conflict(__("entity-importer.attribute-id-does-not-exist", ["attributes" => implode(", ", $indexErrors)]));
             $valid = false;
         }
+
 
         if(count($nameErrors) > 0) {
             $this->resolver->conflict(__("entity-importer.attribute-column-does-not-exist", ["columns" => implode(", ", $nameErrors)]));

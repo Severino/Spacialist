@@ -35,6 +35,8 @@ class EntityCreator {
 
     /** @var array<int, int> reserved ids, not used yet */
     private array $reservedIds = [];
+    /** How many ids to reserve next, grows up to CHUNK_SIZE */
+    private int $reserveCount = 10;
     /** Rows waiting to be inserted */
     private array $pending = [];
     /** @var array<string, array{parent_id: ?int, count: int}> created entities per parent */
@@ -142,7 +144,6 @@ class EntityCreator {
 
         Entity::query()->fillAndInsert($pending);
 
-        // Load them again, like LogsActivity's fresh() does, to log them
         $ids = array_column($pending, 'id');
         // Loaded again like LogsActivity's fresh() does, for the 'created' entries
         Entity::withoutGlobalScopes()->whereIn('id', $ids)->get()
@@ -168,7 +169,7 @@ class EntityCreator {
             try {
                 broadcast(new EntitiesImported($user, $entityTypeId, $count, array_values($parents)))->toOthers();
             } catch(BroadcastException $e) {
-                if(env('APP_DEBUG')) {
+                if(config('app.debug')) {
                     info("BroadcastException while broadcasting EntitiesImported");
                 }
             }
@@ -190,13 +191,18 @@ class EntityCreator {
         return ++$this->lastRanks[$key];
     }
 
+    /**
+     * Takes ids from the entities sequence in batches. Small imports only
+     * take a few, so they don't leave large gaps in the ids.
+     */
     private function nextId(): int {
         if(count($this->reservedIds) === 0) {
             $table = (new Entity)->getTable();
             $this->reservedIds = array_map(
                 fn($row) => (int) $row->id,
-                DB::select("SELECT nextval(pg_get_serial_sequence(?, 'id')) AS id FROM generate_series(1, ?)", [$table, self::CHUNK_SIZE])
+                DB::select("SELECT nextval(pg_get_serial_sequence(?, 'id')) AS id FROM generate_series(1, ?)", [$table, $this->reserveCount])
             );
+            $this->reserveCount = min(self::CHUNK_SIZE, $this->reserveCount * 10);
         }
         return array_shift($this->reservedIds);
     }

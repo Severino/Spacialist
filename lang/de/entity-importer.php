@@ -8,6 +8,7 @@ return [
     'csv-column-mismatch' => 'Die Anzahl der Spalten in der aktuellen Zeile \':data\' (:data_count Spalten) stimmt nicht mit den Spalten der Kopfzeile \':header_data\' (:header_count Spalten) überein.',
     'attribute-could-not-be-imported' => 'Attribut konnte nicht importiert werden: :attributeErrors',
     'attribute-id-does-not-exist' => 'Die Attribut-ID existiert nicht: :attributes',
+    'duplicate-columns' => 'Spaltennamen müssen eindeutig sein, mehrfach vorhanden: :columns',
     'attribute-column-does-not-exist' => 'Die Attribut-Spalten existieren nicht: :columns',
     'name-column-does-not-exist' => 'Die Spalte für den Namen existiert nicht: :column',
     'parent-column-does-not-exist' => 'Die Spalte für die Eltern-Entität existiert nicht: :column',
