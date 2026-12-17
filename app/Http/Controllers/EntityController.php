@@ -490,27 +490,6 @@ class EntityController extends Controller {
         ], 201);
     }
 
-    /**
-     * Progress of a running import of the current user, see ImportProgress.
-     */
-    public function getImportProgress(string $id) {
-        $user = auth()->user();
-        if(!$user->can('entity_create') || !$user->can('entity_write')) {
-            return response()->json([
-                'error' => __('You do not have the permission to import entity data'),
-            ], 403);
-        }
-        if(!ImportProgress::isValidId($id)) {
-            return response()->json(['error' => 'Invalid progress id'], 400);
-        }
-
-        $progress = ImportProgress::get($user->id, $id);
-        if(!isset($progress)) {
-            return response()->json(['error' => 'No import with this progress id'], 404);
-        }
-        return response()->json($progress);
-    }
-
     function exportEntityTree($id, Request $request) {
         $user = auth()->user();
         if(!$user->can('entity_read') || !$user->can('entity_share')) {

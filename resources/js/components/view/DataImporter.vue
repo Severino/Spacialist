@@ -219,7 +219,6 @@
     import { useToast } from '@/plugins/toast.js';
 
     import {
-        getEntityImportProgress,
         importEntityData,
         validateEntityData,
     } from '@/api.js';
@@ -235,6 +234,10 @@
     import {
         handleUnhandledErrors
     } from '@/bootstrap/http.js';
+
+    import {
+        listenToUserChannel,
+    } from '@/helpers/websocket.js';
 
 
     export default {
@@ -464,8 +467,8 @@
             };
 
             // Progress: the upload itself is reported by axios, the import on the
-            // server is polled from the progress endpoint while the request runs.
-            let progressPoll = null;
+            // server sends EntityImportProgress events over websockets.
+            let stopListeningToProgress = null;
             let progressClock = null;
             const formatDuration = ms => {
                 const seconds = Math.floor((ms || 0) / 1000);
@@ -473,9 +476,9 @@
                 return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
             };
             const stopProgress = _ => {
-                clearInterval(progressPoll);
+                stopListeningToProgress?.();
+                stopListeningToProgress = null;
                 clearInterval(progressClock);
-                progressPoll = null;
                 progressClock = null;
                 if(state.progress.startedAt) {
                     state.progress.elapsedMs = Date.now() - state.progress.startedAt;
@@ -493,18 +496,19 @@
                 progressClock = setInterval(_ => {
                     state.progress.elapsedMs = Date.now() - state.progress.startedAt;
                 }, 250);
-                progressPoll = setInterval(_ => {
-                    if(state.progress.phase == 'uploading') return;
-                    getEntityImportProgress(progressId).then(progress => {
+                try {
+                    stopListeningToProgress = listenToUserChannel('EntityImportProgress', progress => {
                         // The final state is set by the import response
-                        if(!state.uploading || !['importing', 'saving'].includes(progress.phase)) return;
+                        if(progress.progress_id != progressId || !state.uploading) return;
+                        if(!['importing', 'saving'].includes(progress.phase)) return;
                         state.progress.phase = progress.phase;
                         state.progress.percent = progress.percent;
                         state.progress.rows = progress.rows;
-                    }).catch(_ => {
-                        // Not started yet or no shared cache, keep the last state
                     });
-                }, 1000);
+                } catch(e) {
+                    // No websocket connection, the import works without progress
+                    console.error(e);
+                }
             };
             const onUploadProgress = event => {
                 if(!event.total) return;

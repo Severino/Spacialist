@@ -9,6 +9,7 @@ use App\Events\AttributeValueUpdated;
 use App\Events\EntityDataUpdated;
 use App\Events\EntitiesImported;
 use App\Events\EntityCreated;
+use App\Events\EntityImportProgress;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -1302,7 +1303,8 @@ class ApiDataImporterTest extends TestCase {
         $this->assertEquals(13, $dispatched[0]->attributeValues[0]['attributeValue']['attribute_id']);
     }
 
-    public function testDataImportReportsProgress() {
+    public function testDataImportBroadcastsProgress() {
+        Event::fake([EntityImportProgress::class]);
         $progressId = 'test-progress-1234';
         $this->userRequest()->post('/api/v1/entity/import', [
             'file' => $this->createCSVFile([
@@ -1315,18 +1317,20 @@ class ApiDataImporterTest extends TestCase {
             'progress_id' => $progressId,
         ])->assertStatus(201);
 
-        $this->userRequest()->get("/api/v1/entity/import/progress/$progressId")
-            ->assertStatus(200)
-            ->assertJson([
-                'phase' => 'done',
-                'rows' => 2,
-                'percent' => 100,
-                'error' => null,
-            ]);
+        $events = Event::dispatched(EntityImportProgress::class)->map(fn ($e) => $e[0]);
+        $this->assertEquals('importing', $events->first()->phase);
+        $last = $events->last();
+        $this->assertEquals($progressId, $last->progress_id);
+        $this->assertEquals('done', $last->phase);
+        $this->assertEquals(2, $last->rows);
+        $this->assertEquals(100, $last->percent);
+        $this->assertNull($last->error);
+        // Only the importing user gets it
+        $this->assertEquals(['private-App.User.' . $this->user->id], array_map(fn ($c) => $c->name, $last->broadcastOn()));
     }
 
-    public function testDataImportReportsFailedProgress() {
-        $progressId = 'test-progress-failed';
+    public function testDataImportBroadcastsFailedProgress() {
+        Event::fake([EntityImportProgress::class]);
         $this->userRequest()->post('/api/v1/entity/import', [
             'file' => $this->createCSVFile([
                 ['name', 'parent', 'Abmessungen'],
@@ -1334,19 +1338,16 @@ class ApiDataImporterTest extends TestCase {
             ]),
             'data' => $this->getDimensionsData(),
             'metadata' => $this->getMetaData(),
-            'progress_id' => $progressId,
+            'progress_id' => 'test-progress-failed',
         ])->assertStatus(400);
 
-        $this->userRequest()->get("/api/v1/entity/import/progress/$progressId")
-            ->assertStatus(200)
-            ->assertJson(['phase' => 'failed']);
+        $this->assertEquals('failed', Event::dispatched(EntityImportProgress::class)->last()[0]->phase);
     }
 
-    public function testImportProgressUnknownOrInvalidId() {
-        $this->userRequest()->get('/api/v1/entity/import/progress/does-not-exist-1')
-            ->assertStatus(404);
-        $this->userRequest()->get('/api/v1/entity/import/progress/bad!')
-            ->assertStatus(400);
+    public function testDataImportWithoutProgressIdBroadcastsNoProgress() {
+        Event::fake([EntityImportProgress::class]);
+        $this->postNestedImport([['Import Root', '', 'note']])->assertStatus(201);
+        Event::assertNotDispatched(EntityImportProgress::class);
     }
 
     /**
@@ -1806,7 +1807,6 @@ class ApiDataImporterTest extends TestCase {
         return [
             "POST   /api/v1/entity/import" => Permission::for("post", "/api/v1/entity/import", $message),
             "POST   /api/v1/entity/import/validate" => Permission::for("post", "/api/v1/entity/import/validate", $message),
-            "GET    /api/v1/entity/import/progress/abcdefgh" => Permission::for("get", "/api/v1/entity/import/progress/abcdefgh", $message),
         ];
     }
 }

@@ -373,11 +373,6 @@ export async function importEntityData(data, onUploadProgress = null) {
     );
 }
 
-// Not queued: it is polled while the import request is still running.
-export async function getEntityImportProgress(progressId) {
-    return http.get(`/entity/import/progress/${progressId}`).then(response => response.data);
-}
-
 export async function fetchTopEntities() {
     return $httpQueue.add(
         () => http.get(`/entity/top`).then(response => response.data)

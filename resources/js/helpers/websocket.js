@@ -85,6 +85,22 @@ export function subscribeNotifications(callback) {
     return channelname;
 }
 
+/**
+ * Listens to an event on the private channel of the current user.
+ * Returns a function that stops listening (the channel stays subscribed,
+ * notifications use it too).
+ */
+export function listenToUserChannel(event, callback) {
+    const uid = useUserStore().getCurrentUserId;
+    const channelname = `App.User.${uid}`;
+    if(!activeChannels[channelname]) {
+        subscribeTo(channelname, true);
+    }
+    const channel = activeChannels[channelname];
+    channel.listen(event, callback);
+    return _ => channel.stopListening(event, callback);
+}
+
 export function stopListeningTo(channelname, event) {
     const channel = activeChannels[channelname];
     if(!channel) return;
