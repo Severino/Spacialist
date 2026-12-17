@@ -373,9 +373,13 @@ export async function importEntityData(data, onUploadProgress = null) {
     );
 }
 
-export async function fetchTopEntities() {
+// Children of several parents with one request: { id|'root': [children] }
+export async function fetchChildrenOfParents(parentIds, withTopLevel = false) {
     return $httpQueue.add(
-        () => http.get(`/entity/top`).then(response => response.data)
+        () => http.post(`/entity/byParents`, {
+            parents: parentIds,
+            top_level: withTopLevel,
+        }).then(response => response.data)
     );
 }
 

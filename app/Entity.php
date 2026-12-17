@@ -247,6 +247,42 @@ class Entity extends Model implements Searchable {
         return $entities;
     }
 
+    /**
+     * Children of several parents with one query, like getEntitiesByParent().
+     *
+     * @param int[] $ids Parent ids
+     * @param bool $withTopLevel Also return the top-level entities (key 'root')
+     * @return array<int|string, \Illuminate\Support\Collection> parent id (or 'root') => children
+     */
+    public static function getEntitiesByParents(array $ids, bool $withTopLevel = false, $skipMetadata = false): array {
+        $query = self::withCount(['child_entities as children_count'])
+            ->where(function($query) use ($ids, $withTopLevel) {
+                $query->whereIn('root_entity_id', $ids);
+                if($withTopLevel) {
+                    $query->orWhereNull('root_entity_id');
+                }
+            });
+        if($skipMetadata) {
+            $query->without('user');
+        }
+        $entities = $query->orderBy('rank')->get();
+        if($skipMetadata) {
+            $entities->each(fn ($entity) => $entity->setAppends([]));
+        }
+
+        $result = [];
+        foreach($ids as $id) {
+            $result[$id] = [];
+        }
+        if($withTopLevel) {
+            $result['root'] = [];
+        }
+        foreach($entities as $entity) {
+            $result[$entity->root_entity_id ?? 'root'][] = $entity;
+        }
+        return $result;
+    }
+
     private function moveOrFail(int | null $parentId) {
         if(isset($parentId)) {
             if($parentId == $this->id) {

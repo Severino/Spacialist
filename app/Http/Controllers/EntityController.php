@@ -326,6 +326,29 @@ class EntityController extends Controller {
 
     // POST
 
+    /**
+     * Children of several parents at once, e.g. to refresh the tree after an
+     * import: { parents: [ids], top_level: bool } => { id|'root': [children] }
+     */
+    public function getEntitiesByParents(Request $request) {
+        $user = auth()->user();
+        if(!$user->can('entity_read')) {
+            return response()->json([
+                'error' => __('You do not have the permission to get an entity set'),
+            ], 403);
+        }
+        $this->validate($request, [
+            'parents' => 'array',
+            'parents.*' => 'integer',
+            'top_level' => 'boolean',
+        ]);
+
+        $ids = array_values(array_unique(array_map('intval', $request->input('parents', []))));
+        return response()->json(
+            (object) Entity::getEntitiesByParents($ids, $request->boolean('top_level'), true)
+        );
+    }
+
     public function addEntity(Request $request) {
         $user = auth()->user();
         if(!$user->can('entity_create')) {

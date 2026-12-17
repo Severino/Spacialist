@@ -36,7 +36,7 @@ import {
     deleteEntityType,
     duplicateEntityType,
     fetchChildren as fetchChildrenApi,
-    fetchTopEntities,
+    fetchChildrenOfParents,
     fetchEntityMetadata,
     getEntity,
     getEntityComments,
@@ -568,12 +568,12 @@ export const useEntityStore = defineStore('entity', {
          * they are fetched when the parent is opened.
          */
         async addImportedEntities(created) {
+            // Loaded lists are reloaded with one request, the others only counted
+            const reload = [];
+            let reloadTopLevel = false;
             for(const { parent_id, count } of created) {
                 if(parent_id === null) {
-                    const topEntities = await fetchTopEntities();
-                    topEntities
-                        .filter(entity => !this.entities[entity.id])
-                        .forEach(entity => this.add(entity));
+                    reloadTopLevel = true;
                     continue;
                 }
 
@@ -581,15 +581,20 @@ export const useEntityStore = defineStore('entity', {
                 if(!parent) continue;
 
                 if(parent.childrenLoaded) {
-                    // add() counts every new child, so the count stays right
-                    const children = await fetchChildrenApi(parent_id);
-                    children
-                        .filter(entity => !this.entities[entity.id])
-                        .forEach(entity => this.add(entity));
+                    reload.push(parent_id);
                 } else {
                     parent.children_count += count;
                     parent.state.openable = true;
                 }
+            }
+            if(reload.length == 0 && !reloadTopLevel) return;
+
+            const childrenByParent = await fetchChildrenOfParents(reload, reloadTopLevel);
+            for(const children of Object.values(childrenByParent)) {
+                // add() counts every new child, so the count stays right
+                children
+                    .filter(entity => !this.entities[entity.id])
+                    .forEach(entity => this.add(entity));
             }
         },
         async fetchChildren(id, sort = { by: 'rank', dir: 'asc' }) {
