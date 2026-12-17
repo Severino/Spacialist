@@ -1,9 +1,11 @@
 <template>
-    <div
-        v-if="state.init"
-        class="d-flex flex-column h-100"
-    >
-        <router-view />
+    <div class="d-flex flex-column h-100">
+        <div
+            v-if="state.init"
+            class="d-flex flex-column h-100"
+        >
+            <router-view />
+        </div>
         <modals-container />
         <div
             id="toast-container"
@@ -15,9 +17,13 @@
 <script>
     import {
         reactive,
-        nextTick,
         onMounted,
+        watch,
     } from 'vue';
+    import {
+        useRoute,
+        useRouter,
+    } from 'vue-router';
 
     import {
         ModalsContainer,
@@ -41,6 +47,8 @@
             const { t } = useI18n();
             const systemStore = useSystemStore();
             const userStore = useUserStore();
+            const route = useRoute();
+            const router = useRouter();
 
             // FETCH
 
@@ -49,8 +57,34 @@
                 // init: computed(_ => systemStore.appInitialized),
             });
 
+            watch(() => userStore.userLoggedIn, (loggedIn) => {
+                if(!loggedIn) {
+                    if(route.name !== 'login') {
+                        router.replace({
+                            name: 'login',
+                            query: route.fullPath == '/' ? {} : {
+                                redirectTo: route.fullPath,
+                            },
+                        });
+                    }
+                } else if(route.name == 'login') {
+                    router.replace(route.query.redirectTo || { name: 'home' });
+                }
+            });
+
             // ON MOUNTED
             onMounted(async _ => {
+                provideToast({
+                    duration: 2500,
+                    autohide: true,
+                    channel: 'success',
+                    icon: true,
+                    simple: false,
+                    is_tag: false,
+                    container: 'toast-container',
+                });
+                useToast();
+
                 try {
                     await userStore.checkAuth();
                 } catch(e) {
@@ -61,19 +95,6 @@
                     }
                 }
                 state.init = true;
-
-                nextTick(_ => {
-                    provideToast({
-                        duration: 2500,
-                        autohide: true,
-                        channel: 'success',
-                        icon: true,
-                        simple: false,
-                        is_tag: false,
-                        container: 'toast-container',
-                    });
-                    useToast();
-                });
             });
 
             // RETURN

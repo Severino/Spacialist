@@ -69,7 +69,7 @@ export const useUserStore = defineStore('user', {
     }),
     getters: {
         isSameUser: state => userId => {
-            return state.user.id == userId;
+            return state.user?.id == userId;
         },
         getPreferenceByKey: state => key => {
             return state.preferences[key];
@@ -104,7 +104,7 @@ export const useUserStore = defineStore('user', {
                 }
             };
         },
-        getUserModerated: state => state.user.roles.some(role => role.is_moderated),
+        getUserModerated: state => state.user?.roles?.some(role => role.is_moderated) ?? false,
         getNotifications(state) {
             const user = this.getCurrentUser;
             if(!user) return [];
@@ -164,9 +164,12 @@ export const useUserStore = defineStore('user', {
             await useSystemStore().initialize();
         },
         async logout() {
-            await logout();
-            // this.setLoginState(false);
-            this.setActiveUser({});
+            try {
+                await logout();
+            } finally {
+                // this.setLoginState(false);
+                this.setActiveUser(null);
+            }
         },
         setActiveUser(user, merge = false) {
             if(merge) {

@@ -413,7 +413,6 @@
         reactive,
         computed,
         onMounted,
-        watch,
     } from 'vue';
 
     import {
@@ -454,7 +453,6 @@
         setup(props) {
             const { t, locale } = useI18n();
             const currentRoute = useRoute();
-            
             const pluginStore = usePluginStore();
             const systemStore = useSystemStore();
             const userStore = useUserStore();
@@ -546,12 +544,14 @@
             const deleteNotification = event => {
                 deleteNotificationHelper(event);
             };
-            const logout = _ => {
-                userStore.logout().then(_ => {
-                    router.push({
+            const logout = async _ => {
+                try {
+                    await userStore.logout();
+                } finally {
+                    await router.push({
                         name: 'login'
                     });
-                });
+                }
             };
             const showAboutModal = _ => {
                 showAbout();
@@ -564,6 +564,10 @@
                 try {
                     await systemStore.initialize(locale);
                     systemStore.setAppState(true);
+                    const loginAttempts = state.authUser?.login_attempts;
+                    if(loginAttempts > 0 || loginAttempts === 0) {
+                        showConfirmPassword(state.authUser.id);
+                    }
                 } catch(e) {
                     if(e.response.status == 401) {
                         systemStore.setAppState(true);
@@ -571,15 +575,6 @@
                         throwError(e);
                     }
                 };
-            });
-
-            // WATCHER
-            watch(_ => state.loggedIn, (newValue, oldValue) => {
-                if(newValue && !oldValue) {
-                    if(state.authUser.login_attempts > 0 || state.authUser.login_attempts === 0) {
-                        showConfirmPassword(state.authUser.id);
-                    }
-                }
             });
 
             // RETURN
