@@ -1057,6 +1057,14 @@
                     "msg_detail": "Error while importing entry in line {count} (<span class='fst-italic'>{name}</span>) while parsing column <span class='fw-bold'>{col_name}</span> (#{index}) of type <span class='fst-italic'>{datatype}</span> with invalid value <span class='fw-bold'>{value}</span>",
                     "msg": "Error while importing entry in line {count} (<span class='fst-italic'>{name}</span>): <span class='fw-bold'>{value}</span>"
                 }
+            },
+            "progress": {
+                "uploading": "Uploading file…",
+                "importing": "Importing…",
+                "saving": "Saving…",
+                "done": "Import finished",
+                "failed": "Import failed",
+                "rows": "{cnt} row | {cnt} rows"
             }
         },
         "map": {

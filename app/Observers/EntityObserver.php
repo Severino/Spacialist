@@ -10,6 +10,7 @@ use App\Notification;
 use App\Notifications\EntityUpdated as EntityUpdatedNotification;
 use App\User;
 use Illuminate\Broadcasting\BroadcastException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 
 class EntityObserver
@@ -22,6 +23,11 @@ class EntityObserver
      * @return void
      */
     public function saving(Entity $entity) : void {
+        // A new entity has no activity yet, so there is nobody to notify.
+        if(!$entity->exists) {
+            return;
+        }
+
         $user = auth()->user();
         $userIds = $entity->activities()->groupBy('causer_id')->where('causer_id', '<>', $user->id)->pluck('causer_id')->toArray();
         foreach($userIds as $uid) {
@@ -41,18 +47,24 @@ class EntityObserver
      *
      */
     public function saved(Entity $entity) : void {
-        try {
-            $user = auth()->user();
-            if($entity->wasRecentlyCreated) {
-                broadcast(new EntityCreated($entity, $user))->toOthers();
-            } else {
-                broadcast(new EntityUpdated($entity, $user))->toOthers();
+        $user = auth()->user();
+        $wasRecentlyCreated = $entity->wasRecentlyCreated;
+
+        // Broadcast only once the surrounding transaction is committed (or right
+        // away when there is none), so clients never hear about rolled back data.
+        DB::afterCommit(function() use ($entity, $user, $wasRecentlyCreated) {
+            try {
+                if($wasRecentlyCreated) {
+                    broadcast(new EntityCreated($entity, $user))->toOthers();
+                } else {
+                    broadcast(new EntityUpdated($entity, $user))->toOthers();
+                }
+            } catch(BroadcastException $e) {
+                if(env('APP_DEBUG')) {
+                    info("BroadcastException while handling saved() event in EntityObserver");
+                }
             }
-        } catch(BroadcastException $e) {
-            if(env('APP_DEBUG')) {
-                info("BroadcastException while handling saved() event in EntityObserver");
-            }
-        }
+        });
     }
 
     /**

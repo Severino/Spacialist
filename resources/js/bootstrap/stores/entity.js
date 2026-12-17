@@ -36,6 +36,7 @@ import {
     deleteEntityType,
     duplicateEntityType,
     fetchChildren as fetchChildrenApi,
+    fetchChildrenOfParents,
     fetchEntityMetadata,
     getEntity,
     getEntityComments,
@@ -560,6 +561,42 @@ export const useEntityStore = defineStore('entity', {
                 this.selectedEntityUserIds.splice(idx, 1);
             }
         },
+        /**
+         * Adds entities created in bulk (e.g. by an import) to the tree.
+         * created: [{ parent_id, count }], parent_id null for top-level entities.
+         * Children of parents that are not loaded yet are only counted,
+         * they are fetched when the parent is opened.
+         */
+        async addImportedEntities(created) {
+            // Loaded lists are reloaded with one request, the others only counted
+            const reload = [];
+            let reloadTopLevel = false;
+            for(const { parent_id, count } of created) {
+                if(parent_id === null) {
+                    reloadTopLevel = true;
+                    continue;
+                }
+
+                const parent = this.entities[parent_id];
+                if(!parent) continue;
+
+                if(parent.childrenLoaded) {
+                    reload.push(parent_id);
+                } else {
+                    parent.children_count += count;
+                    parent.state.openable = true;
+                }
+            }
+            if(reload.length == 0 && !reloadTopLevel) return;
+
+            const childrenByParent = await fetchChildrenOfParents(reload, reloadTopLevel);
+            for(const children of Object.values(childrenByParent)) {
+                // add() counts every new child, so the count stays right
+                children
+                    .filter(entity => !this.entities[entity.id])
+                    .forEach(entity => this.add(entity));
+            }
+        },
         async fetchChildren(id, sort = { by: 'rank', dir: 'asc' }) {
             const childData = await fetchChildrenApi(id)
             return this.setDescendants({
@@ -593,6 +630,16 @@ export const useEntityStore = defineStore('entity', {
         externalAttributeValueDeleted(entityId, attributeId) {
             this.receivedEntityData[entityId] = {};
             this.receivedEntityData[entityId][attributeId] = {};
+        },
+        externalAttributeValuesUpdated(entityId, attributeValues) {
+            const received = {};
+            for(const { attributeValue, value } of attributeValues) {
+                received[attributeValue.attribute_id] = {
+                    ...attributeValue,
+                    value,
+                };
+            }
+            this.receivedEntityData[entityId] = received;
         },
         externalAttributeValueUpdated(entityId, attributeValue, value) {
             const attributeId = attributeValue.attribute_id;

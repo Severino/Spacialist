@@ -60,6 +60,42 @@
                         {{ t('main.importer.import_settings') }}
                     </header>
                     <div class="card-body overflow-y-auto mh-100">
+                        <div
+                            v-if="state.progress.phase"
+                            class="mb-3"
+                        >
+                            <div class="d-flex justify-content-between small mb-1">
+                                <span>
+                                    {{ t(`main.importer.progress.${state.progress.phase}`) }}
+                                    <span v-if="state.progress.rows > 0">
+                                        &middot; {{ t('main.importer.progress.rows', { cnt: state.progress.rows.toLocaleString() }, state.progress.rows) }}
+                                    </span>
+                                </span>
+                                <span class="font-monospace">
+                                    <i class="fas fa-fw fa-stopwatch" />
+                                    {{ formatDuration(state.progress.elapsedMs) }}
+                                </span>
+                            </div>
+                            <div
+                                class="progress"
+                                role="progressbar"
+                                :aria-valuenow="state.progress.percent"
+                                aria-valuemin="0"
+                                aria-valuemax="100"
+                            >
+                                <div
+                                    class="progress-bar"
+                                    :class="{
+                                        'progress-bar-striped progress-bar-animated': state.uploading,
+                                        'bg-success': state.progress.phase == 'done',
+                                        'bg-danger': state.progress.phase == 'failed',
+                                    }"
+                                    :style="{ width: `${state.progress.percent}%` }"
+                                >
+                                    {{ state.progress.percent }}%
+                                </div>
+                            </div>
+                        </div>
                         <importer-update-state
                             v-if="state.validated"
                             :conflict="state.validationData.conflict"
@@ -163,6 +199,7 @@
     import {
         computed,
         nextTick,
+        onBeforeUnmount,
         onMounted,
         reactive,
         ref,
@@ -197,6 +234,10 @@
     import {
         handleUnhandledErrors
     } from '@/bootstrap/http.js';
+
+    import {
+        listenToUserChannel,
+    } from '@/helpers/websocket.js';
 
 
     export default {
@@ -425,33 +466,109 @@
                     .finally(_ => state.validating = false);
             };
 
+            // Progress: the upload itself is reported by axios, the import on the
+            // server sends EntityImportProgress events over websockets.
+            let stopListeningToProgress = null;
+            let progressClock = null;
+            const formatDuration = ms => {
+                const seconds = Math.floor((ms || 0) / 1000);
+                const minutes = Math.floor(seconds / 60);
+                return `${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+            };
+            const stopProgress = _ => {
+                stopListeningToProgress?.();
+                stopListeningToProgress = null;
+                clearInterval(progressClock);
+                progressClock = null;
+                if(state.progress.startedAt) {
+                    state.progress.elapsedMs = Date.now() - state.progress.startedAt;
+                }
+            };
+            const startProgress = progressId => {
+                stopProgress();
+                state.progress = {
+                    phase: 'uploading',
+                    percent: 0,
+                    rows: 0,
+                    startedAt: Date.now(),
+                    elapsedMs: 0,
+                };
+                progressClock = setInterval(_ => {
+                    state.progress.elapsedMs = Date.now() - state.progress.startedAt;
+                }, 250);
+                try {
+                    stopListeningToProgress = listenToUserChannel('EntityImportProgress', progress => {
+                        // The final state is set by the import response
+                        if(progress.progress_id != progressId || !state.uploading) return;
+                        if(!['importing', 'saving'].includes(progress.phase)) return;
+                        state.progress.phase = progress.phase;
+                        state.progress.percent = progress.percent;
+                        state.progress.rows = progress.rows;
+                    });
+                } catch(e) {
+                    // No websocket connection, the import works without progress
+                    console.error(e);
+                }
+            };
+            const onUploadProgress = event => {
+                if(!event.total) return;
+                if(event.loaded < event.total) {
+                    state.progress.percent = Math.round(100 * event.loaded / event.total);
+                } else if(state.progress.phase == 'uploading') {
+                    state.progress.phase = 'importing';
+                    state.progress.percent = 0;
+                }
+            };
+            onBeforeUnmount(_ => stopProgress());
+
             const upload = _ => {
                 state.uploading = true;
                 const formData = buildFormData();
+                const progressId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+                formData.append('progress_id', progressId);
+                startProgress(progressId);
 
-                importEntityData(formData).then(data => {
+                // Success and failure are handled separately, so an error while
+                // updating the UI after a successful import is not shown as a
+                // failed import.
+                importEntityData(formData, onUploadProgress).then(data => {
+                    stopProgress();
+                    state.uploading = false;
                     state.imported = true;
-                    for(let i = 0; i < data.length; i++) {
-                        entityStore.add(data[i]);
+                    state.progress.phase = 'done';
+                    state.progress.percent = 100;
+                    state.progress.rows = data.entities.length;
+
+                    try {
+                        toast.$toast(t('main.importer.success', {
+                            cnt: data.entities.length
+                        }, data.entities.length), '', {
+                            duration: 2500,
+                            autohide: true,
+                            channel: 'success',
+                            icon: true,
+                            simple: true,
+                        });
+                    } catch(e) {
+                        console.error(e);
                     }
-                    toast.$toast(t('main.importer.success', {
-                        cnt: data.length
-                    }, data.length), '', {
-                        duration: 2500,
-                        autohide: true,
-                        channel: 'success',
-                        icon: true,
-                        simple: true,
-                    });
-                }).catch(axiosError => {
+                    // Reload the affected parts of the entity tree
+                    entityStore.addImportedEntities(data.created || []).catch(e => console.error(e));
+                }, axiosError => {
+                    stopProgress();
+                    state.uploading = false;
+                    state.progress.phase = 'failed';
+                    if(!axiosError?.response) {
+                        // No response, e.g. the connection was lost
+                        console.error(axiosError);
+                        return;
+                    }
                     handleUnhandledErrors(axiosError, (e) => {
                         showImportError({
                             message: e.response.data.error,
                             data: e.response.data.data,
                         });
                     });
-                }).finally(_ => {
-                    state.uploading = false;
                 });
             };
             const addFile = (file) => {
@@ -497,8 +614,10 @@
             };
 
             const resetImport = _ => {
+                stopProgress();
                 state.uploading = false;
                 state.imported = false;
+                state.progress = { phase: '', percent: 0, rows: 0, startedAt: null, elapsedMs: 0 };
             };
 
             const resetValidation = _ => {
@@ -560,6 +679,13 @@
                 csvTableCollapsed: computed(_ => state.fileLoaded && !csvTableRef.value?.csvSettings?.showPreview),
                 uploading: false,
                 imported: false,
+                progress: {
+                    phase: '',
+                    percent: 0,
+                    rows: 0,
+                    startedAt: null,
+                    elapsedMs: 0,
+                },
                 validating: false,
                 validated: false,
                 validationErrors: [],
@@ -609,6 +735,7 @@
                 addFile,
                 cancelImport,
                 extractColumns,
+                formatDuration,
                 onAttributeMappingSelected,
                 onEntityTypeSelected,
                 onNameColumnChanged,

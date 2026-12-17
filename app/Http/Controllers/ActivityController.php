@@ -79,9 +79,12 @@ class ActivityController extends Controller
             $text = $request->input('text');
             $words = explode(' ', $text);
             foreach($words as $w) {
-                $query->where(function($q) use($w) {
-                    $q->whereRaw("properties->>'attributes' ilike '%$w%'")
-                        ->orWhereRaw("properties->>'old' ilike '%$w%'");
+                $like = '%' . addcslashes($w, '%_\\') . '%';
+                $query->where(function($q) use($like) {
+                    // 'values' holds the attribute values of an import entry
+                    $q->whereRaw("properties->>'attributes' ilike ?", [$like])
+                        ->orWhereRaw("properties->>'old' ilike ?", [$like])
+                        ->orWhereRaw("properties->>'values' ilike ?", [$like]);
                 });
             }
         }

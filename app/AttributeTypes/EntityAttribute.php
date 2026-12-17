@@ -3,6 +3,7 @@
 namespace App\AttributeTypes;
 
 use App\Entity;
+use App\Exceptions\AmbiguousValueException;
 use App\Exceptions\InvalidDataException;
 use App\Utils\StringUtils;
 
@@ -16,7 +17,12 @@ class EntityAttribute extends AttributeBase
     public static function parseImport(int|float|bool|string $data) : mixed {
         // TODO: This does not check if the entity that is selected is actually valid!
         $data = StringUtils::useGuard(InvalidDataException::class)($data);
-        $entityId = Entity::getFromPath($data);
+        // A name alone is enough while it is unique, otherwise the path is needed
+        try {
+            $entityId = Entity::getFromPath($data);
+        } catch(AmbiguousValueException $e) {
+            throw InvalidDataException::ambiguousEntity($data);
+        }
         if($entityId === null) {
             throw InvalidDataException::invalidEntity($data);
         }

@@ -95,6 +95,7 @@ return [
     'not_in'               => 'Der gewählte Wert für :attribute ist ungültig.',
     'not_regex'            => ':Attribute hat ein ungültiges Format.',
     'numeric'              => ':Attribute muss eine Zahl sein.',
+    'object_ambiguous'     => ':Object ist nicht eindeutig, bitte den vollständigen Pfad angeben.',
     'object_missing'       => ':Object existiert nicht.',
     'present'              => ':Attribute muss vorhanden sein.',
     'regex'                => ':Attribute Format ist ungültig.',

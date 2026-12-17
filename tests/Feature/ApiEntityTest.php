@@ -272,6 +272,33 @@ class ApiEntityTest extends TestCase
         ]);
     }
 
+    #[TestDox('POST   /api/v1/entity/byParents  -  Get the children of several parents at once.')]
+    public function testEntityParentsEndpoint()
+    {
+        $response = $this->userRequest()
+            ->post('/api/v1/entity/byParents', ['parents' => [2, 7, 99], 'top_level' => true])
+            ->assertStatus(200);
+
+        $this->assertEquals([3, 4, 5], array_column($response->json('2'), 'id'));
+        $this->assertEquals([8], array_column($response->json('7'), 'id'));
+        $this->assertEquals([], $response->json('99'));
+        $this->assertEqualsCanonicalizing([1, 6, 7], array_column($response->json('root'), 'id'));
+        $this->assertArrayHasKey('children_count', $response->json('root.0'));
+
+        $response = $this->userRequest()
+            ->post('/api/v1/entity/byParents', ['parents' => [7]])
+            ->assertStatus(200)
+            ->assertExactJsonStructure(['7']);
+
+        // More parents than one query can bind (e.g. after a large import)
+        $parents = array_merge([2], range(100000, 170000));
+        $response = $this->userRequest()
+            ->post('/api/v1/entity/byParents', ['parents' => $parents])
+            ->assertStatus(200);
+        $this->assertCount(count($parents), $response->json());
+        $this->assertEquals([3, 4, 5], array_column($response->json('2'), 'id'));
+    }
+
     // ==========================================
     //              [[ POST ]]
     // ==========================================
@@ -737,6 +764,7 @@ class ApiEntityTest extends TestCase
             "GET    /api/v1/entity/1/data/14"              => Permission::for("get", "/api/v1/entity/1/data/14", "You do not have the permission to get an entity's data"),
             "GET    /api/v1/entity/1/export"            => Permission::for("get", "/api/v1/entity/1/export", "You do not have the permission to export an entity tree"),
             "GET    /api/v1/entity/1/parent/metadata"            => Permission::for("get", "/api/v1/entity/1/parent/metadata", "You do not have the permission to get an entity's parent id's"),
+            "POST   /api/v1/entity/byParents"              => Permission::for("post", "/api/v1/entity/byParents", "You do not have the permission to get an entity set"),
             "POST   /api/v1/entity"                        => Permission::for("post", "/api/v1/entity", "You do not have the permission to add a new entity"),
             "PATCH  /api/v1/entity/1/attributes"           => Permission::for("patch", "/api/v1/entity/1/attributes", "You do not have the permission to modify an entity's data"),
             "PATCH  /api/v1/entity/1/attribute/13"         => Permission::for("patch", "/api/v1/entity/1/attribute/13", "You do not have the permission to modify an entity's data"),

@@ -366,9 +366,20 @@ export async function exportEntityTree(root) {
     );
 }
 
-export async function importEntityData(data) {
+export async function importEntityData(data, onUploadProgress = null) {
+    const config = onUploadProgress ? { onUploadProgress } : {};
     return $httpQueue.add(
-        () => http.post(`/entity/import`, data).then(response => response.data).catch(e => { throw e; })
+        () => http.post(`/entity/import`, data, config).then(response => response.data).catch(e => { throw e; })
+    );
+}
+
+// Children of several parents with one request: { id|'root': [children] }
+export async function fetchChildrenOfParents(parentIds, withTopLevel = false) {
+    return $httpQueue.add(
+        () => http.post(`/entity/byParents`, {
+            parents: parentIds,
+            top_level: withTopLevel,
+        }).then(response => response.data)
     );
 }
 

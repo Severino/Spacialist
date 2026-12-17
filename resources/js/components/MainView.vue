@@ -102,6 +102,7 @@
         handleBibliographyUpdated,
         handleBibliographyDeleted,
         handleEntityCreated,
+        handleEntitiesImported,
         handleEntityUpdated,
         handleEntityDeleted,
     } from '@/handlers/system.js';
@@ -169,6 +170,7 @@
                 channels.system = subscribeSystemChannel();
                 listenToList(channels.system, [
                     handleEntityCreated,
+                    handleEntitiesImported,
                     handleEntityUpdated,
                     handleEntityDeleted,
                     handleBibliographyCreated,

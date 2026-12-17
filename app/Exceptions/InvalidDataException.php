@@ -57,6 +57,10 @@ class InvalidDataException extends Exception
         return self::objectNotFound('entity', $entity);
     }
 
+    public static function ambiguousEntity(string $entity) {
+        return new self(__('validation.object_ambiguous', ['object' => 'entity']), $entity);
+    }
+
     public static function invalidEntities(array $entities) {
         return self::objectNotFound('entity', $entities);
     }

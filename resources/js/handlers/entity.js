@@ -18,7 +18,12 @@ const sendInfoToastMessage = message => {
 
 export const handleEntityDataUpdated = {
     'EntityDataUpdated': e => {
-        console.log('handleEntityDataUpdated', e);
+        // Only handle event if from different user
+        if(e.user.id == useUserStore().getCurrentUserId) return;
+        // Sent once per entity by bulk changes (e.g. the entity import)
+        // with all of its changed attribute values.
+        if(!e.attributeValues?.length) return;
+        useEntityStore().externalAttributeValuesUpdated(e.entity.id, e.attributeValues);
     },
 };
 
